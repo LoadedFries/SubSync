@@ -1,4 +1,5 @@
 import os
+import numpy as np
 from faster_whisper import WhisperModel
 
 class AudioTranscriber:
@@ -16,29 +17,25 @@ class AudioTranscriber:
         self.model = WhisperModel(self.model_size, device=self.device, compute_type=self.compute_type)
         print("Model loaded successfully.")
 
-    def transcribe(self, audio_path: str) -> list:
+    def transcribe(self, audio_data) -> list:
         """
-        Transcribe an audio file and return a list of segments with timestamps.
+        Transcribe an audio chunk (numpy array or file path) and return a list of segments.
         """
-        if not os.path.exists(audio_path):
-            raise FileNotFoundError(f"Audio file not found: {audio_path}")
-
-        segments, info = self.model.transcribe(audio_path, beam_size=5)
-        
-        # print("Detected language '%s' with probability %f" % (info.language, info.language_probability))
+        segments, info = self.model.transcribe(audio_data, beam_size=5, condition_on_previous_text=False)
         
         transcription = []
         for segment in segments:
-            transcription.append({
-                "start": segment.start,
-                "end": segment.end,
-                "text": segment.text.strip()
-            })
+            text = segment.text.strip()
+            if text:
+                transcription.append({
+                    "start": segment.start,
+                    "end": segment.end,
+                    "text": text
+                })
             
         return transcription
 
 if __name__ == "__main__":
     # Simple test
     transcriber = AudioTranscriber("tiny")
-    # You would need a real audio file here
     print("Transcriber ready.")

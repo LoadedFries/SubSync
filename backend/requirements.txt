@@ -3,3 +3,6 @@ uvicorn
 python-multipart
 faster-whisper
 aiofiles
+websockets
+ffmpeg-python
+loguru
