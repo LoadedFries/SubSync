@@ -1,157 +1,430 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+"""
+SubSync backend — FastAPI server.
+
+Endpoints
+---------
+POST /session/start    — start (or restart) a transcription session
+POST /session/seek     — restart ffmpeg at a new video timestamp
+POST /session/pause    — pause transcription (kills ffmpeg, keeps state)
+POST /session/resume   — resume from last known time
+POST /session/stop     — tear down a session
+GET  /session/stream   — SSE: emits subtitle segments as they're committed
+GET  /health           — liveness
+
+Sessions are keyed by a client-provided sessionId (the extension generates
+one per video tab).
+"""
+
+from __future__ import annotations
+
 import asyncio
-import json
+import logging
+import os
+import time
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Dict, Optional
+
 import numpy as np
-from loguru import logger
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sse_starlette.sse import EventSourceResponse
 
-from transcriber import AudioTranscriber
-from stream_manager import StreamManager
+from hls_fetcher import HlsFetcher
+from stream_manager import FFmpegStream, StreamConfig
+from transcriber import SessionState, Transcriber
 
-app = FastAPI(title="SubSync Backend")
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("subsync.main")
+
+
+# --- request models ---------------------------------------------------------
+
+class StartRequest(BaseModel):
+    sessionId: str = Field(..., min_length=1)
+    url: str
+    headers: Dict[str, str] = Field(default_factory=dict)
+    startTime: float = 0.0
+    # "url"      — let ffmpeg's HTTP stack fetch the manifest + segments.
+    # "py_fetch" — Python (httpx) fetches manifest + segments, pipes the
+    #              raw MPEG-TS bytes into ffmpeg via stdin. Works on CDNs
+    #              that reject ffmpeg's TLS/Range behavior.
+    mode: str = "py_fetch"
+
+
+class SeekRequest(BaseModel):
+    sessionId: str
+    time: float
+
+
+class SimpleSessionRequest(BaseModel):
+    sessionId: str
+
+
+# --- session bookkeeping ---------------------------------------------------
+
+@dataclass
+class Session:
+    id: str
+    url: str
+    headers: Dict[str, str]
+    state: SessionState
+    mode: str = "py_fetch"
+    stream: Optional[FFmpegStream] = None
+    worker: Optional[asyncio.Task] = None
+    fetcher: Optional[HlsFetcher] = None
+    fetcher_task: Optional[asyncio.Task] = None
+    sub_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=256))
+    paused: bool = False
+    closed: bool = False
+    current_time: float = 0.0
+
+
+SESSIONS: Dict[str, Session] = {}
+TRANSCRIBER: Optional[Transcriber] = None
+
+
+# --- lifecycle --------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global TRANSCRIBER
+    model_size = os.environ.get("WHISPER_MODEL", "base")
+    device = os.environ.get("WHISPER_DEVICE", "auto")
+    compute = os.environ.get("WHISPER_COMPUTE", "auto")
+    language = os.environ.get("WHISPER_LANGUAGE") or None
+    TRANSCRIBER = Transcriber(
+        model_size=model_size,
+        device=device,
+        compute_type=compute,
+        language=language,
+    )
+    log.info("subsync ready")
+    yield
+    # Shutdown: tear everything down
+    for sid in list(SESSIONS.keys()):
+        await _destroy_session(sid)
+
+
+app = FastAPI(title="SubSync", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"],  # local dev; extension origins vary
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-transcriber = AudioTranscriber(model_size="base")
-subtitle_queue = asyncio.Queue()
 
-stream_manager = None
-transcription_task = None
+# --- internals --------------------------------------------------------------
 
-audio_buffer = bytearray()
-MAX_BUFFER_SIZE = 16000 * 2 * 5
-CHUNK_SIZE = 4096
+async def _worker(session: Session) -> None:
+    """Pull PCM chunks from the ffmpeg queue, feed whisper, push subtitles out."""
+    assert TRANSCRIBER is not None
+    log.info("[%s] worker started base=%.3f", session.id, session.state.base_time)
+    try:
+        while not session.closed:
+            assert session.stream is not None
+            try:
+                chunk = await asyncio.wait_for(session.stream.queue.get(), timeout=30.0)
+            except asyncio.TimeoutError:
+                log.warning("[%s] no audio for 30s — ending", session.id)
+                break
+            if chunk is None:
+                log.info("[%s] ffmpeg eof", session.id)
+                break
 
-current_playback_time = 0.0
-is_playing = False
+            # Run whisper off the event loop — it's CPU-heavy.
+            segments = await asyncio.to_thread(
+                TRANSCRIBER.push_and_transcribe, session.state, chunk
+            )
+            # Track approximate playback time for resume after pause.
+            session.current_time = session.state.last_committed_end
 
-class StreamRequest(BaseModel):
-    url: str
-    headers: dict
-    pageUrl: str = ""
-
-class PlaybackRequest(BaseModel):
-    timestamp: float
-    paused: bool
-    playbackRate: float = 1.0
-
-class SeekRequest(BaseModel):
-    timestamp: float
-
-async def read_audio_and_transcribe():
-    global audio_buffer, current_playback_time
-    while True:
-        if stream_manager and stream_manager.process:
-            chunk = await stream_manager.read_audio_chunk(CHUNK_SIZE)
-            if not chunk:
-                await asyncio.sleep(0.1)
-                continue
-                
-            audio_buffer.extend(chunk)
-            
-            if len(audio_buffer) >= 16000 * 2 * 3:
-                if len(audio_buffer) > MAX_BUFFER_SIZE:
-                    audio_buffer = audio_buffer[-MAX_BUFFER_SIZE:]
-                
-                logger.debug(f"Processing audio buffer of size {len(audio_buffer)} bytes...")
-                
-                audio_np = np.frombuffer(audio_buffer, dtype=np.int16).astype(np.float32) / 32768.0
-                
+            for seg in segments:
+                payload = {
+                    "start": round(seg.start, 3),
+                    "end": round(seg.end, 3),
+                    "text": seg.text,
+                }
                 try:
-                    loop = asyncio.get_running_loop()
-                    segments = await loop.run_in_executor(None, transcriber.transcribe, audio_np)
-                    
-                    if segments:
-                        text = " ".join([seg['text'] for seg in segments])
-                        logger.info(f"TRANSCRIBED: {text}")
-                        
-                        await subtitle_queue.put({
-                            "type": "final",
-                            "text": text,
-                            "startTime": current_playback_time,
-                            "endTime": current_playback_time + 3.0
-                        })
-                    else:
-                        logger.debug("Whisper returned no text for this chunk.")
-                except Exception as e:
-                    logger.error(f"Transcription error: {e}")
-                    
-                audio_buffer = audio_buffer[len(audio_buffer)//2:]
-                current_playback_time += 1.5 
-        else:
-            await asyncio.sleep(0.5)
+                    session.sub_queue.put_nowait(payload)
+                except asyncio.QueueFull:
+                    # Drop oldest to keep latency low
+                    try:
+                        session.sub_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                    session.sub_queue.put_nowait(payload)
+    except asyncio.CancelledError:
+        log.info("[%s] worker cancelled", session.id)
+        raise
+    except Exception:
+        log.exception("[%s] worker crashed", session.id)
+    finally:
+        log.info("[%s] worker exit", session.id)
 
-@app.post("/api/stream")
-async def handle_stream(req: StreamRequest):
-    global stream_manager, transcription_task
-    logger.info(f"Stream discovered: {req.url}")
-    
-    if stream_manager:
-        await stream_manager.stop_stream()
-        
-    stream_manager = StreamManager(manifest_url=req.url, headers=req.headers)
-    logger.info(f"Automatically starting stream at {current_playback_time}")
-    await stream_manager.start_stream(start_timestamp=current_playback_time)
-    
-    if not transcription_task or transcription_task.done():
-        transcription_task = asyncio.create_task(read_audio_and_transcribe())
-    return {"status": "ok"}
 
-@app.post("/api/playback")
-async def handle_playback(req: PlaybackRequest):
-    global current_playback_time, is_playing, transcription_task
-    current_playback_time = req.timestamp
-    is_playing = not req.paused
-    
-    if is_playing and stream_manager and not stream_manager.process:
-        logger.info(f"Playback resumed, starting stream at {req.timestamp}")
-        await stream_manager.start_stream(start_timestamp=req.timestamp)
-        if not transcription_task or transcription_task.done():
-            transcription_task = asyncio.create_task(read_audio_and_transcribe())
-    elif not is_playing and stream_manager and stream_manager.process:
-        logger.info("Playback paused, stopping stream")
-        await stream_manager.stop_stream()
-        audio_buffer.clear()
-    return {"status": "ok"}
+def _spawn_stream(session: Session, start_time: float) -> None:
+    """(Re)start the audio pipeline for `session` at `start_time`.
 
-@app.post("/api/seek")
-async def handle_seek(req: SeekRequest):
-    global current_playback_time
-    current_playback_time = req.timestamp
-    logger.info(f"Seek detected to {req.timestamp}")
-    
-    if stream_manager:
-        audio_buffer.clear()
-        await stream_manager.start_stream(start_timestamp=req.timestamp)
-    return {"status": "ok"}
+    For mode="url"      → ffmpeg fetches the URL directly.
+    For mode="py_fetch" → ffmpeg reads MPEG-TS bytes from stdin, and a
+                          Python HlsFetcher feeds them in.
+    Caller must stop the old stream + fetcher before calling.
+    """
+    assert TRANSCRIBER is not None
+    loop = asyncio.get_event_loop()
 
-@app.get("/api/subtitles")
-async def get_subtitles(request: Request):
-    async def event_generator():
+    if session.mode == "py_fetch":
+        cfg = StreamConfig(mode="stdin")
+        session.stream = FFmpegStream(cfg, loop)
+        session.stream.start()
+
+        stream_ref = session.stream
+
+        def _write(data: bytes) -> None:
+            if stream_ref:
+                stream_ref.write(data)
+
+        def _on_done() -> None:
+            if stream_ref:
+                stream_ref.close_stdin()
+
+        session.fetcher = HlsFetcher(
+            url=session.url,
+            headers=session.headers,
+            start_time=start_time,
+            write_bytes=_write,
+            on_done=_on_done,
+        )
+        session.fetcher_task = asyncio.create_task(session.fetcher.run())
+    else:
+        cfg = StreamConfig(
+            url=session.url, headers=session.headers, start_time=start_time, mode="url"
+        )
+        session.stream = FFmpegStream(cfg, loop)
+        session.stream.start()
+
+    TRANSCRIBER.reset_session(session.state, base_time=start_time)
+    session.current_time = start_time
+
+
+async def _teardown_pipeline(session: Session) -> None:
+    """Stop the fetcher + ffmpeg for `session` (idempotent)."""
+    if session.fetcher:
+        session.fetcher.stop()
+    if session.fetcher_task:
+        session.fetcher_task.cancel()
+        try:
+            await session.fetcher_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        session.fetcher_task = None
+    session.fetcher = None
+    if session.stream:
+        session.stream.stop()
+        session.stream = None
+
+
+async def _destroy_session(session_id: str) -> None:
+    session = SESSIONS.pop(session_id, None)
+    if not session:
+        return
+    session.closed = True
+    await _teardown_pipeline(session)
+    if session.worker:
+        session.worker.cancel()
+        try:
+            await session.worker
+        except (asyncio.CancelledError, Exception):
+            pass
+    # Drain the sub_queue with a sentinel so any SSE consumer exits cleanly.
+    try:
+        session.sub_queue.put_nowait({"_eof": True})
+    except asyncio.QueueFull:
+        pass
+
+
+# --- endpoints --------------------------------------------------------------
+
+@app.get("/health")
+async def health():
+    return {"ok": True, "sessions": len(SESSIONS)}
+
+
+@app.post("/debug/probe")
+async def debug_probe(req: StartRequest):
+    """
+    Fetch the m3u8 (and its first segment) with the supplied headers and
+    report HTTP status + first KB. Useful for diagnosing CDN rejections
+    without spinning up ffmpeg.
+    """
+    import urllib.request
+    import urllib.error
+    import re as _re
+
+    def _fetch(url: str, headers: Dict[str, str]) -> Dict:
+        try:
+            r = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                body = resp.read(4096)
+                return {
+                    "url": url,
+                    "status": resp.status,
+                    "headers": dict(resp.headers),
+                    "len_first_4k": len(body),
+                    "head_preview": body[:512].decode("utf-8", "replace"),
+                }
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read(512).decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            return {"url": url, "status": e.code, "error": str(e), "head_preview": body}
+        except Exception as e:
+            return {"url": url, "error": f"{type(e).__name__}: {e}"}
+
+    manifest = _fetch(req.url, req.headers)
+    seg_result = None
+    body = manifest.get("head_preview", "")
+    if "#EXTM3U" in body:
+        # Find first segment line (non-#-prefixed)
+        seg_line = next(
+            (
+                l.strip()
+                for l in body.splitlines()
+                if l.strip() and not l.startswith("#")
+            ),
+            None,
+        )
+        if seg_line:
+            from urllib.parse import urljoin
+            seg_url = urljoin(req.url, seg_line)
+            seg_result = _fetch(seg_url, req.headers)
+    return {"manifest": manifest, "first_segment": seg_result}
+
+
+@app.post("/session/start")
+async def session_start(req: StartRequest):
+    if TRANSCRIBER is None:
+        raise HTTPException(503, "model not ready")
+
+    # If a session with this id already exists, tear it down first.
+    if req.sessionId in SESSIONS:
+        await _destroy_session(req.sessionId)
+
+    session = Session(
+        id=req.sessionId,
+        url=req.url,
+        headers=req.headers,
+        state=SessionState(base_time=req.startTime),
+        mode=req.mode,
+    )
+    SESSIONS[req.sessionId] = session
+
+    _spawn_stream(session, req.startTime)
+    session.worker = asyncio.create_task(_worker(session))
+    return {"ok": True, "sessionId": session.id, "mode": session.mode}
+
+
+@app.post("/session/seek")
+async def session_seek(req: SeekRequest):
+    session = SESSIONS.get(req.sessionId)
+    if not session:
+        raise HTTPException(404, "no such session")
+    await _teardown_pipeline(session)
+    if session.worker:
+        session.worker.cancel()
+        try:
+            await session.worker
+        except (asyncio.CancelledError, Exception):
+            pass
+    session.closed = False
+    _spawn_stream(session, req.time)
+    session.worker = asyncio.create_task(_worker(session))
+    return {"ok": True, "time": req.time}
+
+
+@app.post("/session/pause")
+async def session_pause(req: SimpleSessionRequest):
+    session = SESSIONS.get(req.sessionId)
+    if not session:
+        raise HTTPException(404, "no such session")
+    if session.paused:
+        return {"ok": True, "paused": True}
+    session.paused = True
+    await _teardown_pipeline(session)
+    if session.worker:
+        session.worker.cancel()
+        try:
+            await session.worker
+        except (asyncio.CancelledError, Exception):
+            pass
+        session.worker = None
+    return {"ok": True, "paused": True, "time": session.current_time}
+
+
+@app.post("/session/resume")
+async def session_resume(req: SimpleSessionRequest):
+    session = SESSIONS.get(req.sessionId)
+    if not session:
+        raise HTTPException(404, "no such session")
+    if not session.paused:
+        return {"ok": True, "paused": False}
+    session.paused = False
+    session.closed = False
+    _spawn_stream(session, session.current_time)
+    session.worker = asyncio.create_task(_worker(session))
+    return {"ok": True, "paused": False, "time": session.current_time}
+
+
+@app.post("/session/stop")
+async def session_stop(req: SimpleSessionRequest):
+    await _destroy_session(req.sessionId)
+    return {"ok": True}
+
+
+@app.get("/session/stream")
+async def session_stream(request: Request, sessionId: str):
+    session = SESSIONS.get(sessionId)
+    if not session:
+        raise HTTPException(404, "no such session")
+
+    async def event_gen():
+        # Initial hello so the client knows the channel is open.
+        yield {"event": "open", "data": "{}"}
+        last_keepalive = time.monotonic()
         while True:
             if await request.is_disconnected():
                 break
             try:
-                data = await asyncio.wait_for(subtitle_queue.get(), timeout=1.0)
-                yield f"data: {json.dumps(data)}\n\n"
+                payload = await asyncio.wait_for(session.sub_queue.get(), timeout=10.0)
             except asyncio.TimeoutError:
-                # Send keep-alive comment
-                yield ": keep-alive\n\n"
-    
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+                # SSE keepalive comment — keeps proxies from closing idle conns.
+                yield {"event": "ping", "data": "{}"}
+                last_keepalive = time.monotonic()
+                continue
+            if isinstance(payload, dict) and payload.get("_eof"):
+                yield {"event": "end", "data": "{}"}
+                break
+            import json
+            yield {"event": "subtitle", "data": json.dumps(payload)}
 
-@app.get("/")
-def read_root():
-    return {"message": "SubSync Backend API is running."}
+    return EventSourceResponse(event_gen())
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "main:app",
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8765")),
+        log_level=os.environ.get("LOG_LEVEL", "info").lower(),
+    )

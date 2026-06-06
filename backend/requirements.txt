@@ -1,8 +1,7 @@
-fastapi
-uvicorn
-python-multipart
-faster-whisper
-aiofiles
-websockets
-ffmpeg-python
-loguru
+fastapi>=0.115
+uvicorn[standard]>=0.30
+faster-whisper>=1.1.0
+numpy>=1.26
+pydantic>=2.10
+sse-starlette>=2.1
+httpx[http2]>=0.27

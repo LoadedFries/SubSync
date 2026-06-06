@@ -1,123 +1,209 @@
+"""
+Per-session ffmpeg audio extractor.
+
+Each session owns one ffmpeg subprocess that pulls from the source URL
+(HLS playlist or raw video file), seeks to the requested start time, and
+emits raw 16kHz mono PCM (s16le) on stdout. A background reader thread
+converts the PCM to float32 and pushes it into an asyncio.Queue for the
+transcriber loop.
+
+Seek / pause / resume are implemented by killing and restarting ffmpeg
+at a new offset — for live transcription this is simpler and cheaper
+than trying to keep one long-lived process in sync.
+"""
+
+from __future__ import annotations
+
 import asyncio
-import subprocess
+import logging
 import os
+import shlex
 import signal
-from loguru import logger
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from typing import Dict, Optional
 
-class StreamManager:
-    def __init__(self, manifest_url: str, headers: dict):
-        self.manifest_url = manifest_url
-        self.headers = headers
-        self.process = None
-        self.output_buffer = None
-        self._stop_event = asyncio.Event()
+import numpy as np
 
-    async def start_stream(self, start_timestamp: float = 0.0):
-        """
-        Start ffmpeg process to extract audio from the manifest URL, starting from a given timestamp.
-        """
-        if self.process:
-            await self.stop_stream()
-            
-        self._stop_event.clear()
+log = logging.getLogger("subsync.stream")
 
-        # Construct ffmpeg command
-        # Read the stream, optionally seek, and output raw 16kHz mono s16le PCM audio
-        cmd = [
-            'ffmpeg',
-            '-hide_banner',
-            '-loglevel', 'error',
-            '-headers', self._format_headers(self.headers)
+SAMPLE_RATE = 16000
+CHANNELS = 1
+BYTES_PER_SAMPLE = 2  # s16le
+CHUNK_SECONDS = 2.0
+CHUNK_BYTES = int(SAMPLE_RATE * CHUNK_SECONDS) * CHANNELS * BYTES_PER_SAMPLE
+
+
+@dataclass
+class StreamConfig:
+    url: Optional[str] = None
+    headers: Dict[str, str] = field(default_factory=dict)
+    start_time: float = 0.0
+    # "url"   — ffmpeg fetches the URL itself (default)
+    # "stdin" — extension feeds raw .ts bytes over /session/feed
+    mode: str = "url"
+
+
+class FFmpegStream:
+    """Wraps one ffmpeg subprocess emitting PCM into an asyncio queue."""
+
+    def __init__(self, config: StreamConfig, loop: asyncio.AbstractEventLoop) -> None:
+        self.config = config
+        self.loop = loop
+        self.queue: asyncio.Queue[Optional[np.ndarray]] = asyncio.Queue(maxsize=64)
+        self.proc: Optional[subprocess.Popen] = None
+        self._reader_thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+
+    def _build_command(self) -> list[str]:
+        cmd: list[str] = [
+            "ffmpeg", "-hide_banner",
+            "-loglevel", os.environ.get("FFMPEG_LOGLEVEL", "info"),
+            "-nostdin",
         ]
-        
-        if start_timestamp > 0:
-            cmd.extend(['-ss', str(start_timestamp)])
-            
-        cmd.extend([
-            '-i', self.manifest_url,
-            '-f', 's16le',
-            '-ac', '1',
-            '-ar', '16000',
-            '-vn', # No video
-            'pipe:1'
-        ])
-        
-        logger.info(f"Starting ffmpeg with cmd: {' '.join(cmd)}")
-        
-        try:
-            self.process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                preexec_fn=os.setsid # To allow killing process group
-            )
-            logger.info(f"FFmpeg started with PID {self.process.pid}")
-            
-            async def log_stderr():
-                try:
-                    while self.process and self.process.stderr:
-                        line = await self.process.stderr.readline()
-                        if not line:
-                            break
-                        logger.error(f"FFmpeg stderr: {line.decode().strip()}")
-                except Exception as e:
-                    pass
-            asyncio.create_task(log_stderr())
-            
-        except Exception as e:
-            logger.error(f"Failed to start FFmpeg: {e}")
-            raise e
 
-    def _format_headers(self, headers: dict) -> str:
-        """Format headers for ffmpeg -headers argument"""
-        formatted = ""
-        for k, v in headers.items():
-            if k.lower() in ['host', 'connection']: # skip some headers
-                continue
-            # FFmpeg does not natively decompress zstd over HTTP. If we forward the browser's 
-            # Accept-Encoding (which includes zstd), the server returns zstd compressed bytes, 
-            # causing FFmpeg to crash with "Invalid data found". We force gzip/deflate.
-            if k.lower() == 'accept-encoding':
-                formatted += f"Accept-Encoding: gzip, deflate\r\n"
-                continue
-                
-            formatted += f"{k}: {v}\r\n"
-        return formatted
+        if self.config.mode == "stdin":
+            # Demux concatenated MPEG-TS segments piped from the extension.
+            cmd += ["-f", "mpegts", "-i", "pipe:0"]
+        else:
+            h = {k.lower(): v for k, v in self.config.headers.items()}
+            user_agent = h.pop("user-agent", None)
+            referer = h.pop("referer", None)
+            h.setdefault("accept", "*/*")
+            h.setdefault("accept-encoding", "identity")
+            h.setdefault("sec-fetch-mode", "cors")
+            h.setdefault("sec-fetch-site", "cross-site")
+            h.setdefault("sec-fetch-dest", "empty")
+            if user_agent:
+                cmd += ["-user_agent", user_agent]
+            if referer:
+                cmd += ["-referer", referer]
+            if h:
+                joined = "".join(f"{k}: {v}\r\n" for k, v in h.items())
+                cmd += ["-headers", joined]
+            cmd += [
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+                "-multiple_requests", "1",
+                "-rw_timeout", "15000000",
+            ]
+            if self.config.start_time > 0:
+                cmd += ["-ss", f"{self.config.start_time:.3f}"]
+            cmd += ["-i", self.config.url]
 
-    async def read_audio_chunk(self, chunk_size: int = 4096) -> bytes:
-        """
-        Read a chunk of audio from the ffmpeg stdout pipe.
-        """
-        if not self.process or not self.process.stdout:
-            return b""
-            
-        if self._stop_event.is_set():
-            return b""
-            
-        try:
-            data = await self.process.stdout.read(chunk_size)
-            return data
-        except Exception as e:
-            logger.error(f"Error reading from FFmpeg pipe: {e}")
-            return b""
+        # Mute video, pull audio, resample to 16kHz mono s16le on stdout.
+        cmd += [
+            "-vn",
+            "-ac", str(CHANNELS),
+            "-ar", str(SAMPLE_RATE),
+            "-f", "s16le",
+            "-acodec", "pcm_s16le",
+            "pipe:1",
+        ]
+        return cmd
 
-    async def stop_stream(self):
-        """
-        Stop the ffmpeg process.
-        """
-        self._stop_event.set()
-        if self.process:
-            logger.info("Stopping FFmpeg process...")
+    def start(self) -> None:
+        cmd = self._build_command()
+        log.info("ffmpeg start: %s", " ".join(shlex.quote(c) for c in cmd))
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if self.config.mode == "stdin" else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop, name="ffmpeg-reader", daemon=True
+        )
+        self._reader_thread.start()
+        threading.Thread(
+            target=self._stderr_drain, name="ffmpeg-stderr", daemon=True
+        ).start()
+
+    def _stderr_drain(self) -> None:
+        assert self.proc and self.proc.stderr
+        for line in self.proc.stderr:
             try:
-                # Kill process group
-                os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
-                await asyncio.wait_for(self.process.wait(), timeout=5.0)
-            except Exception as e:
-                logger.warning(f"Error stopping FFmpeg cleanly: {e}")
+                msg = line.decode(errors="replace").rstrip()
+                if not msg:
+                    continue
+                # ffmpeg is verbose; surface anything that looks like a problem
+                # at WARNING, the rest at INFO so they show up by default.
+                lower = msg.lower()
+                if any(k in lower for k in ("error", "failed", "403", "404", "forbidden", "not found", "denied", "invalid")):
+                    log.warning("ffmpeg: %s", msg)
+                else:
+                    log.info("ffmpeg: %s", msg)
+            except Exception:
+                pass
+
+    def _reader_loop(self) -> None:
+        """
+        Coalesce ffmpeg's small stdout bursts into CHUNK_BYTES-sized chunks
+        before handing them to the transcriber. Without this, each tiny burst
+        triggers an expensive whisper call and the pipeline falls behind.
+        """
+        assert self.proc and self.proc.stdout
+        accum = bytearray()
+        try:
+            while not self._stop.is_set():
+                need = CHUNK_BYTES - len(accum)
+                data = self.proc.stdout.read(need)
+                if not data:
+                    break
+                accum += data
+                if len(accum) < CHUNK_BYTES:
+                    continue
+                arr = np.frombuffer(bytes(accum), dtype=np.int16).astype(np.float32) / 32768.0
+                accum.clear()
+                fut = asyncio.run_coroutine_threadsafe(self.queue.put(arr), self.loop)
                 try:
-                    os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
+                    fut.result(timeout=10)
+                except Exception:
+                    break
+            # Flush whatever's left so we don't drop the tail.
+            if accum and not self._stop.is_set():
+                if len(accum) % 2 == 1:
+                    accum.pop()
+                arr = np.frombuffer(bytes(accum), dtype=np.int16).astype(np.float32) / 32768.0
+                fut = asyncio.run_coroutine_threadsafe(self.queue.put(arr), self.loop)
+                try:
+                    fut.result(timeout=10)
                 except Exception:
                     pass
-            finally:
-                self.process = None
-                logger.info("FFmpeg process stopped.")
+        except Exception as e:
+            log.exception("ffmpeg reader crashed: %s", e)
+        finally:
+            asyncio.run_coroutine_threadsafe(self.queue.put(None), self.loop)
+
+    def write(self, data: bytes) -> None:
+        if not self.proc or not self.proc.stdin or self.proc.stdin.closed:
+            return
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as e:
+            log.warning("ffmpeg stdin closed: %s", e)
+
+    def close_stdin(self) -> None:
+        if self.proc and self.proc.stdin and not self.proc.stdin.closed:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.close_stdin()
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.send_signal(signal.SIGTERM)
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+            except ProcessLookupError:
+                pass
+        self.proc = None

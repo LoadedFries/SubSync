@@ -1,0 +1,243 @@
+// content.js — runs in every frame (including cross-origin iframes).
+//
+// Responsibilities
+//  - Find <video> elements as they appear.
+//  - Inject inject.js into the page world to sniff fetch/XHR for media URLs.
+//  - Pick a "best" candidate URL (HLS > MP4 > <video>.currentSrc fallback).
+//  - Tell the background worker to start a session, then receive subtitles
+//    pushed back via runtime.sendMessage and paint them onto an overlay.
+//  - Hook video.play/pause/seeked and forward to the backend.
+//
+// Frames: each frame runs its own copy. We don't try to coordinate cross-
+// frame here — the frame that owns the <video> is the one that drives.
+
+(() => {
+  if (window.__subsyncContentLoaded) return;
+  window.__subsyncContentLoaded = true;
+
+  const SESSION_ID =
+    (crypto.randomUUID && crypto.randomUUID()) ||
+    `s_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+
+  let activeVideo = null;
+  let overlay = null;
+  let overlayText = null;
+  let sessionStarted = false;
+  let lastUrl = null;
+  let candidateUrls = []; // {url, ts}
+  let currentSubtitle = { text: "", until: 0 };
+  let bgPort = null;
+
+  // ---------- page-world sniffer message bridge ----------------------------
+  // inject.js is now a world:"MAIN" content script (declared in manifest)
+  // so the browser injects it natively, bypassing page CSP.
+
+  const DBG = true;
+  const log = (...a) => DBG && console.log("[SubSync]", ...a);
+
+  log("content script loaded", { frame: location.href, top: window === top });
+
+  window.addEventListener("message", (ev) => {
+    if (ev.source !== window) return;
+    const d = ev.data;
+    if (!d || d.source !== "subsync-inject") return;
+    log("page-world hit:", d.kind, d.url);
+    addCandidate(d.url);
+  });
+
+  function addCandidate(url) {
+    if (!url) return;
+    if (candidateUrls.find((c) => c.url === url)) return;
+    candidateUrls.push({ url, ts: Date.now() });
+    log("candidate added:", url, "total=", candidateUrls.length);
+    if (candidateUrls.length > 32) candidateUrls.shift();
+    maybeStart();
+  }
+
+  function pickBestUrl() {
+    // Only streaming manifests are valid session starters. currentSrc on a
+    // <video> is almost always a blob: URL (MSE) or a decoration file
+    // (screenshare.webm, ad pre-roll) — neither is usable for transcription.
+    const ranks = [/\.m3u8/i, /\.mpd/i];
+    for (const re of ranks) {
+      const hit = [...candidateUrls].reverse().find((c) => re.test(c.url));
+      if (hit) return hit.url;
+    }
+    return null;
+  }
+
+  // ---------- video discovery ----------------------------------------------
+
+  function scanForVideo(root = document) {
+    const v = root.querySelector && root.querySelector("video");
+    if (v && !v.dataset.subsyncBound) bindVideo(v);
+  }
+
+  function bindVideo(v) {
+    v.dataset.subsyncBound = "1";
+    activeVideo = v;
+    log("video element bound", { src: v.currentSrc, readyState: v.readyState });
+
+    // Debounce seek — Firefox often fires `seeked` twice back-to-back after
+    // loadedmetadata, which would kill+restart ffmpeg twice and burn HLS tokens.
+    let seekTimer = null;
+    const debouncedSeek = () => {
+      if (seekTimer) clearTimeout(seekTimer);
+      seekTimer = setTimeout(() => {
+        seekTimer = null;
+        sendAction("seek", { time: v.currentTime });
+      }, 400);
+    };
+
+    v.addEventListener("play", () => sendAction("resume"));
+    v.addEventListener("pause", () => sendAction("pause"));
+    v.addEventListener("seeked", debouncedSeek);
+    v.addEventListener("ended", () => sendAction("stop"));
+    v.addEventListener("loadedmetadata", () => maybeStart());
+
+    // If <video> already has a usable src
+    if (v.currentSrc) addCandidate(v.currentSrc);
+
+    attachOverlay(v);
+    maybeStart();
+  }
+
+  const mo = new MutationObserver((muts) => {
+    for (const m of muts) {
+      for (const n of m.addedNodes || []) {
+        if (n.nodeType !== 1) continue;
+        if (n.tagName === "VIDEO") bindVideo(n);
+        else if (n.querySelector) {
+          const v = n.querySelector("video");
+          if (v && !v.dataset.subsyncBound) bindVideo(v);
+        }
+      }
+    }
+  });
+
+  function startObserver() {
+    if (!document.body) {
+      document.addEventListener("DOMContentLoaded", startObserver, { once: true });
+      return;
+    }
+    mo.observe(document.body, { childList: true, subtree: true });
+    scanForVideo();
+  }
+  startObserver();
+
+  // ---------- overlay -------------------------------------------------------
+
+  function attachOverlay(video) {
+    if (overlay) overlay.remove();
+    overlay = document.createElement("div");
+    overlay.className = "subsync-overlay";
+    overlayText = document.createElement("span");
+    overlayText.className = "subsync-overlay-text";
+    overlay.appendChild(overlayText);
+
+    // Mount inside the video's offset parent so it sits over the video box.
+    // Position is recomputed on resize / fullscreen.
+    const mount = video.parentElement || document.body;
+    if (getComputedStyle(mount).position === "static") {
+      mount.style.position = "relative";
+    }
+    mount.appendChild(overlay);
+
+    const reposition = () => {
+      if (!overlay || !activeVideo) return;
+      const r = activeVideo.getBoundingClientRect();
+      const mr = mount.getBoundingClientRect();
+      overlay.style.left = `${r.left - mr.left}px`;
+      overlay.style.top = `${r.top - mr.top}px`;
+      overlay.style.width = `${r.width}px`;
+      overlay.style.height = `${r.height}px`;
+    };
+    reposition();
+    new ResizeObserver(reposition).observe(video);
+    window.addEventListener("resize", reposition);
+    document.addEventListener("fullscreenchange", reposition);
+  }
+
+  function renderSubtitle() {
+    if (!overlayText) return;
+    const now = activeVideo ? activeVideo.currentTime : Date.now() / 1000;
+    if (currentSubtitle.until && now > currentSubtitle.until + 0.2) {
+      overlayText.textContent = "";
+      overlayText.style.opacity = "0";
+    }
+  }
+  setInterval(renderSubtitle, 200);
+
+  // ---------- backend session ----------------------------------------------
+
+  function connectPort() {
+    if (bgPort) return bgPort;
+    bgPort = chrome.runtime.connect({ name: `subsync:${SESSION_ID}` });
+    bgPort.onMessage.addListener((msg) => {
+      if (msg.type === "subtitle") {
+        const { start, end, text } = msg.payload;
+        currentSubtitle = { text, until: end };
+        if (overlayText) {
+          overlayText.textContent = text;
+          overlayText.style.opacity = "1";
+        }
+      } else if (msg.type === "status") {
+        // Could surface in popup
+      }
+    });
+    bgPort.onDisconnect.addListener(() => {
+      bgPort = null;
+    });
+    return bgPort;
+  }
+
+  function maybeStart() {
+    if (sessionStarted) return;
+    if (!activeVideo) {
+      log("maybeStart: no <video> yet");
+      return;
+    }
+    const url = pickBestUrl();
+    if (!url) {
+      log("maybeStart: no usable URL yet — candidates:", candidateUrls.map(c => c.url), "currentSrc:", activeVideo.currentSrc);
+      return;
+    }
+    log("maybeStart: starting session with url=", url);
+    sessionStarted = true;
+    lastUrl = url;
+
+    connectPort();
+    chrome.runtime.sendMessage(
+      {
+        type: "subsync.start",
+        sessionId: SESSION_ID,
+        url,
+        pageUrl: location.href,
+        userAgent: navigator.userAgent,
+        startTime: activeVideo.currentTime || 0,
+      },
+      (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) {
+          console.warn("[SubSync] start failed:", chrome.runtime.lastError, resp);
+          sessionStarted = false;
+        }
+      }
+    );
+  }
+
+  function sendAction(action, extra = {}) {
+    if (!sessionStarted) return;
+    chrome.runtime.sendMessage({
+      type: `subsync.${action}`,
+      sessionId: SESSION_ID,
+      ...extra,
+    });
+  }
+
+  // Tear down on unload so the backend can free ffmpeg.
+  window.addEventListener("beforeunload", () => {
+    if (sessionStarted) {
+      chrome.runtime.sendMessage({ type: "subsync.stop", sessionId: SESSION_ID });
+    }
+  });
+})();
