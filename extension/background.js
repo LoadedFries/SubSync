@@ -110,24 +110,46 @@ async function backend(path, body) {
 
 function openEventStream(sessionId) {
   const url = `${BACKEND}/session/stream?sessionId=${encodeURIComponent(sessionId)}`;
-  // Service workers don't have EventSource in all browsers — use fetch+ReadableStream.
+  console.log("[SubSync bg] SSE fetch starting", url);
   const ctrl = new AbortController();
   (async () => {
     try {
       const resp = await fetch(url, { signal: ctrl.signal });
+      console.log("[SubSync bg] SSE response status", resp.status, "body?", !!resp.body);
       if (!resp.ok || !resp.body) throw new Error(`sse ${resp.status}`);
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
+      let firstChunkLogged = false;
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
+        if (done) {
+          console.log("[SubSync bg] SSE EOF for", sessionId);
+          break;
+        }
+        const chunk = dec.decode(value, { stream: true });
+        if (!firstChunkLogged) {
+          console.log("[SubSync bg] SSE first chunk:", JSON.stringify(chunk).slice(0, 200));
+          firstChunkLogged = true;
+        }
+        buf += chunk;
+        // SSE separates events with a blank line. Accept both \n\n and \r\n\r\n.
         let idx;
-        while ((idx = buf.indexOf("\n\n")) >= 0) {
-          const raw = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          handleSSEEvent(sessionId, raw);
+        while (true) {
+          const a = buf.indexOf("\n\n");
+          const b = buf.indexOf("\r\n\r\n");
+          if (a < 0 && b < 0) break;
+          if (b >= 0 && (a < 0 || b < a)) {
+            idx = b;
+            const raw = buf.slice(0, idx);
+            buf = buf.slice(idx + 4);
+            handleSSEEvent(sessionId, raw);
+          } else {
+            idx = a;
+            const raw = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            handleSSEEvent(sessionId, raw);
+          }
         }
       }
     } catch (e) {
@@ -166,7 +188,17 @@ function handleSSEEvent(sessionId, raw) {
     console.log("[SubSync bg] SSE end for session", sessionId);
     sess.es?.abort();
   } else if (event === "open") {
-    console.log("[SubSync bg] SSE open for session", sessionId);
+    console.log("[SubSync bg] SSE open for session", sessionId, "port?", !!sess.port);
+    // Synthetic "I am alive" subtitle so we can prove the port round-trip
+    // works without waiting for whisper output. Remove once stable.
+    try {
+      sess.port?.postMessage({
+        type: "subtitle",
+        payload: { start: 0, end: 0, text: "[SubSync ready]" },
+      });
+    } catch (e) {
+      console.warn("[SubSync bg] test post failed:", e);
+    }
   }
 }
 
@@ -191,12 +223,14 @@ async function startSession(msg, sender) {
     console.log("[SubSync bg] starting with captured headers:", Object.keys(headers));
   }
   try {
+    console.log("[SubSync bg] POST /session/start", sessionId);
     await backend("/session/start", {
       sessionId,
       url,
       headers,
       startTime: startTime || 0,
     });
+    console.log("[SubSync bg] /session/start OK");
   } catch (e) {
     console.error("[SubSync bg] start failed:", e);
     return { ok: false, error: String(e) };
@@ -208,6 +242,7 @@ async function startSession(msg, sender) {
   }
   sess.url = url;
   if (sess.es) sess.es.abort();
+  console.log("[SubSync bg] opening SSE for session", sessionId, "port?", !!sess.port);
   sess.es = openEventStream(sessionId);
   return { ok: true };
 }
@@ -256,7 +291,9 @@ chrome.runtime.onConnect.addListener((port) => {
     SESSIONS.set(sessionId, sess);
   }
   sess.port = port;
+  console.log("[SubSync bg] port CONNECTED for session", sessionId);
   port.onDisconnect.addListener(() => {
+    console.log("[SubSync bg] port DISCONNECTED for session", sessionId, chrome.runtime.lastError?.message);
     if (sess.port === port) sess.port = null;
   });
 });

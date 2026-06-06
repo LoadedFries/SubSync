@@ -24,7 +24,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
@@ -79,10 +79,29 @@ class Session:
     worker: Optional[asyncio.Task] = None
     fetcher: Optional[HlsFetcher] = None
     fetcher_task: Optional[asyncio.Task] = None
-    sub_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=256))
+    # Fan-out: every connected SSE consumer registers its own queue here so
+    # they each receive a copy of every subtitle. A shared single queue would
+    # split events between consumers — typical symptom: the extension shows
+    # nothing whenever curl/another tab is also reading /session/stream.
+    subscribers: List[asyncio.Queue] = field(default_factory=list)
     paused: bool = False
     closed: bool = False
     current_time: float = 0.0
+
+    def broadcast(self, payload: Dict) -> None:
+        for q in self.subscribers:
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                # Drop oldest for this consumer; don't penalize others.
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    q.put_nowait(payload)
+                except asyncio.QueueFull:
+                    pass
 
 
 SESSIONS: Dict[str, Session] = {}
@@ -153,15 +172,7 @@ async def _worker(session: Session) -> None:
                     "end": round(seg.end, 3),
                     "text": seg.text,
                 }
-                try:
-                    session.sub_queue.put_nowait(payload)
-                except asyncio.QueueFull:
-                    # Drop oldest to keep latency low
-                    try:
-                        session.sub_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                    session.sub_queue.put_nowait(payload)
+                session.broadcast(payload)
     except asyncio.CancelledError:
         log.info("[%s] worker cancelled", session.id)
         raise
@@ -245,11 +256,8 @@ async def _destroy_session(session_id: str) -> None:
             await session.worker
         except (asyncio.CancelledError, Exception):
             pass
-    # Drain the sub_queue with a sentinel so any SSE consumer exits cleanly.
-    try:
-        session.sub_queue.put_nowait({"_eof": True})
-    except asyncio.QueueFull:
-        pass
+    # Tell each connected SSE consumer to close cleanly.
+    session.broadcast({"_eof": True})
 
 
 # --- endpoints --------------------------------------------------------------
@@ -397,25 +405,35 @@ async def session_stream(request: Request, sessionId: str):
     if not session:
         raise HTTPException(404, "no such session")
 
+    queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+    session.subscribers.append(queue)
+    log.info("[%s] SSE subscribe (subscribers=%d)", session.id, len(session.subscribers))
+
     async def event_gen():
-        # Initial hello so the client knows the channel is open.
-        yield {"event": "open", "data": "{}"}
-        last_keepalive = time.monotonic()
-        while True:
-            if await request.is_disconnected():
-                break
+        try:
+            yield {"event": "open", "data": "{}"}
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=10.0)
+                except asyncio.TimeoutError:
+                    yield {"event": "ping", "data": "{}"}
+                    continue
+                if isinstance(payload, dict) and payload.get("_eof"):
+                    yield {"event": "end", "data": "{}"}
+                    break
+                import json
+                yield {"event": "subtitle", "data": json.dumps(payload)}
+        finally:
             try:
-                payload = await asyncio.wait_for(session.sub_queue.get(), timeout=10.0)
-            except asyncio.TimeoutError:
-                # SSE keepalive comment — keeps proxies from closing idle conns.
-                yield {"event": "ping", "data": "{}"}
-                last_keepalive = time.monotonic()
-                continue
-            if isinstance(payload, dict) and payload.get("_eof"):
-                yield {"event": "end", "data": "{}"}
-                break
-            import json
-            yield {"event": "subtitle", "data": json.dumps(payload)}
+                session.subscribers.remove(queue)
+            except ValueError:
+                pass
+            log.info(
+                "[%s] SSE unsubscribe (subscribers=%d)",
+                session.id, len(session.subscribers),
+            )
 
     return EventSourceResponse(event_gen())
 

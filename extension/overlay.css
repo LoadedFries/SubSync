@@ -1,12 +1,14 @@
 .subsync-overlay {
-  position: absolute;
+  position: fixed;
   pointer-events: none;
-  z-index: 2147483646;
+  z-index: 2147483647;
   display: flex;
   align-items: flex-end;
   justify-content: center;
   padding-bottom: 8%;
   box-sizing: border-box;
+  margin: 0;
+  border: 0;
 }
 
 .subsync-overlay-text {
@@ -25,4 +27,18 @@
   opacity: 0;
   transition: opacity 120ms ease-out;
   white-space: pre-wrap;
+
+  /* Allow vertical dragging. pointer-events is auto only on the text pill;
+     the surrounding .subsync-overlay remains pointer-events: none so the
+     video player below still gets click/hover. */
+  pointer-events: auto;
+  cursor: ns-resize;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.subsync-overlay-text.subsync-dragging {
+  cursor: grabbing;
+  transition: none;
 }

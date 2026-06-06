@@ -25,8 +25,28 @@
   let sessionStarted = false;
   let lastUrl = null;
   let candidateUrls = []; // {url, ts}
-  let currentSubtitle = { text: "", until: 0 };
+  // Every subtitle the backend ships, in arrival order. Each entry is
+  // {start, end, text} with start/end in absolute video time. tickOverlay
+  // picks the one whose window contains video.currentTime — so the painted
+  // subtitle always corresponds to *what's playing now*, not to whatever
+  // happened to arrive last.
+  const subtitleBuffer = [];
+  const SUBTITLE_BUFFER_MAX = 1000;
+  // Tolerance around backend [start, end]. The trailing grace keeps the
+  // line visible briefly after the spoken phrase ends; the leading grace
+  // hides brief seek-jitter inside a window.
+  const SHOW_GRACE_BEFORE = 0.3;
+  const SHOW_GRACE_AFTER = 1.0;
+
   let bgPort = null;
+
+  // Vertical offset (in px) applied to the subtitle text so the user can
+  // drag it up/down. Persisted in localStorage so it survives reloads.
+  let subtitleOffsetY = 0;
+  try {
+    const stored = parseFloat(localStorage.getItem("subsync.offsetY") || "0");
+    if (Number.isFinite(stored)) subtitleOffsetY = stored;
+  } catch {}
 
   // ---------- page-world sniffer message bridge ----------------------------
   // inject.js is now a world:"MAIN" content script (declared in manifest)
@@ -135,38 +155,135 @@
     overlayText.className = "subsync-overlay-text";
     overlay.appendChild(overlayText);
 
-    // Mount inside the video's offset parent so it sits over the video box.
-    // Position is recomputed on resize / fullscreen.
-    const mount = video.parentElement || document.body;
-    if (getComputedStyle(mount).position === "static") {
-      mount.style.position = "relative";
-    }
-    mount.appendChild(overlay);
+    // Mount at the document root (or the fullscreen element when present)
+    // so the overlay sits in its own stacking context above the player UI.
+    // Combined with position: fixed (in overlay.css), this puts the subtitle
+    // above every video-control z-index trap.
+    mountOverlay();
 
     const reposition = () => {
       if (!overlay || !activeVideo) return;
       const r = activeVideo.getBoundingClientRect();
-      const mr = mount.getBoundingClientRect();
-      overlay.style.left = `${r.left - mr.left}px`;
-      overlay.style.top = `${r.top - mr.top}px`;
+      // Viewport coordinates — position: fixed uses those directly.
+      overlay.style.left = `${r.left}px`;
+      overlay.style.top = `${r.top}px`;
       overlay.style.width = `${r.width}px`;
       overlay.style.height = `${r.height}px`;
     };
     reposition();
     new ResizeObserver(reposition).observe(video);
     window.addEventListener("resize", reposition);
-    document.addEventListener("fullscreenchange", reposition);
+    window.addEventListener("scroll", reposition, true);
+    document.addEventListener("fullscreenchange", () => {
+      mountOverlay();
+      reposition();
+    });
+
+    applySubtitleOffset();
+    attachDragHandlers();
   }
 
-  function renderSubtitle() {
-    if (!overlayText) return;
-    const now = activeVideo ? activeVideo.currentTime : Date.now() / 1000;
-    if (currentSubtitle.until && now > currentSubtitle.until + 0.2) {
-      overlayText.textContent = "";
-      overlayText.style.opacity = "0";
+  function mountOverlay() {
+    if (!overlay) return;
+    const parent = document.fullscreenElement || document.documentElement;
+    if (overlay.parentElement !== parent) {
+      parent.appendChild(overlay);
     }
   }
-  setInterval(renderSubtitle, 200);
+
+  function applySubtitleOffset() {
+    if (overlayText) {
+      overlayText.style.transform = `translateY(${subtitleOffsetY}px)`;
+    }
+  }
+
+  function attachDragHandlers() {
+    if (!overlayText) return;
+    let startClientY = 0;
+    let startOffset = 0;
+    let dragging = false;
+
+    const onMove = (ev) => {
+      if (!dragging) return;
+      const y = ev.touches ? ev.touches[0].clientY : ev.clientY;
+      subtitleOffsetY = startOffset + (y - startClientY);
+      // Clamp loosely to the video box so it doesn't disappear off-screen.
+      if (activeVideo) {
+        const r = activeVideo.getBoundingClientRect();
+        const maxUp = -(r.height * 0.85);
+        const maxDown = r.height * 0.15;
+        if (subtitleOffsetY < maxUp) subtitleOffsetY = maxUp;
+        if (subtitleOffsetY > maxDown) subtitleOffsetY = maxDown;
+      }
+      applySubtitleOffset();
+      ev.preventDefault();
+    };
+
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      overlayText.classList.remove("subsync-dragging");
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.removeEventListener("touchmove", onMove);
+      document.removeEventListener("touchend", onUp);
+      try {
+        localStorage.setItem("subsync.offsetY", String(subtitleOffsetY));
+      } catch {}
+    };
+
+    const onDown = (ev) => {
+      const y = ev.touches ? ev.touches[0].clientY : ev.clientY;
+      startClientY = y;
+      startOffset = subtitleOffsetY;
+      dragging = true;
+      overlayText.classList.add("subsync-dragging");
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+      document.addEventListener("touchmove", onMove, { passive: false });
+      document.addEventListener("touchend", onUp);
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+
+    overlayText.addEventListener("mousedown", onDown);
+    overlayText.addEventListener("touchstart", onDown, { passive: false });
+  }
+
+  function receiveSubtitle(payload) {
+    if (!payload || typeof payload.text !== "string") return;
+    subtitleBuffer.push(payload);
+    // Bound memory; drop oldest if we accumulate too many.
+    if (subtitleBuffer.length > SUBTITLE_BUFFER_MAX) {
+      subtitleBuffer.splice(0, subtitleBuffer.length - SUBTITLE_BUFFER_MAX);
+    }
+  }
+
+  function pickActiveSubtitle(now) {
+    // Newest-first so when whisper revises a phrase ("2 million." → "2
+    // million kilograms.") the latest revision wins. Each revision overlaps
+    // the previous one in time, so iterating from the end finds the most
+    // refined text that still contains `now`.
+    for (let i = subtitleBuffer.length - 1; i >= 0; i--) {
+      const s = subtitleBuffer[i];
+      if (s.start - SHOW_GRACE_BEFORE <= now && now <= s.end + SHOW_GRACE_AFTER) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  function tickOverlay() {
+    if (!overlayText || !activeVideo) return;
+    const now = activeVideo.currentTime;
+    const active = pickActiveSubtitle(now);
+    const next = active ? active.text : "";
+    if (overlayText.textContent !== next) {
+      overlayText.textContent = next;
+      overlayText.style.opacity = next ? "1" : "0";
+    }
+  }
+  setInterval(tickOverlay, 100);
 
   // ---------- backend session ----------------------------------------------
 
@@ -175,12 +292,8 @@
     bgPort = chrome.runtime.connect({ name: `subsync:${SESSION_ID}` });
     bgPort.onMessage.addListener((msg) => {
       if (msg.type === "subtitle") {
-        const { start, end, text } = msg.payload;
-        currentSubtitle = { text, until: end };
-        if (overlayText) {
-          overlayText.textContent = text;
-          overlayText.style.opacity = "1";
-        }
+        log("subtitle:", msg.payload);
+        receiveSubtitle(msg.payload);
       } else if (msg.type === "status") {
         // Could surface in popup
       }
