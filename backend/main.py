@@ -27,10 +27,15 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 import numpy as np
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
+
+# Load backend/.env so HOST/PORT/WHISPER_* etc. are picked up automatically.
+# Shell env vars still win — dotenv only sets keys that aren't already set.
+load_dotenv()
 
 from hls_fetcher import HlsFetcher
 from stream_manager import FFmpegStream, StreamConfig
@@ -41,6 +46,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("subsync.main")
+ext_log = logging.getLogger("subsync.ext")
 
 
 # --- request models ---------------------------------------------------------
@@ -265,6 +271,24 @@ async def _destroy_session(session_id: str) -> None:
 @app.get("/health")
 async def health():
     return {"ok": True, "sessions": len(SESSIONS)}
+
+
+@app.post("/debug/log")
+async def debug_log(request: Request):
+    """Sink for extension-side debug events so the backend stdout becomes a
+    single unified log stream (extension + backend). The extension's `dbg()`
+    helper posts JSON like {tag, frame, ...rest}.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    tag = body.pop("tag", "?")
+    frame = body.pop("frame", "")
+    if frame and len(frame) > 80:
+        frame = frame[:77] + "..."
+    ext_log.info("%-14s %s %s", tag, frame, body)
+    return {"ok": True}
 
 
 @app.post("/debug/probe")

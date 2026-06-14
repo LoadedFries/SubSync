@@ -9,6 +9,19 @@
 
 const BACKEND = "http://127.0.0.1:8765";
 
+// Forward debug events to backend's /debug/log so a single `tail -f` on the
+// backend shows both ends of the pipeline. Non-blocking; failures swallowed.
+function dbg(tag, extra) {
+  try {
+    fetch(`${BACKEND}/debug/log`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tag, frame: "bg", ...(extra || {}) }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {}
+}
+
 // sessionId -> { port, es, tabId, frameId, url }
 const SESSIONS = new Map();
 
@@ -43,6 +56,7 @@ function onSendHeadersHandler(details) {
     }
     if (Object.keys(h).length === 0) return;
     console.log("[SubSync bg] media request:", details.url, Object.keys(h));
+    dbg("hdr_capture", { url: details.url, keys: Object.keys(h) });
     HEADER_CACHE.set(details.url, { headers: h, ts: Date.now() });
     if (HEADER_CACHE.size > HEADER_CACHE_MAX) {
       const oldest = [...HEADER_CACHE.entries()].sort(
@@ -130,6 +144,7 @@ function openEventStream(sessionId) {
         const chunk = dec.decode(value, { stream: true });
         if (!firstChunkLogged) {
           console.log("[SubSync bg] SSE first chunk:", JSON.stringify(chunk).slice(0, 200));
+          dbg("sse_first", { sessionId, preview: chunk.slice(0, 120) });
           firstChunkLogged = true;
         }
         buf += chunk;
@@ -179,6 +194,7 @@ function handleSSEEvent(sessionId, raw) {
       return;
     }
     console.log("[SubSync bg] subtitle from backend:", payload, "→ port?", !!sess.port);
+    dbg("sub_from_be", { sessionId, hasPort: !!sess.port, payload });
     try {
       sess.port?.postMessage({ type: "subtitle", payload });
     } catch (e) {
@@ -224,6 +240,7 @@ async function startSession(msg, sender) {
   }
   try {
     console.log("[SubSync bg] POST /session/start", sessionId);
+    dbg("start_session", { sessionId, url, startTime: startTime || 0, hdrKeys: Object.keys(headers) });
     await backend("/session/start", {
       sessionId,
       url,
@@ -233,6 +250,7 @@ async function startSession(msg, sender) {
     console.log("[SubSync bg] /session/start OK");
   } catch (e) {
     console.error("[SubSync bg] start failed:", e);
+    dbg("start_session_failed", { sessionId, error: String(e) });
     return { ok: false, error: String(e) };
   }
   let sess = SESSIONS.get(sessionId);
@@ -248,14 +266,17 @@ async function startSession(msg, sender) {
 }
 
 async function seekSession(msg) {
+  dbg("seek_to_be", { sessionId: msg.sessionId, time: msg.time });
   try {
     await backend("/session/seek", { sessionId: msg.sessionId, time: msg.time });
   } catch (e) {
     console.warn("[SubSync bg] seek:", e);
+    dbg("seek_failed", { sessionId: msg.sessionId, error: String(e) });
   }
 }
 
 async function pauseSession(msg) {
+  dbg("pause_to_be", { sessionId: msg.sessionId });
   try {
     await backend("/session/pause", { sessionId: msg.sessionId });
   } catch (e) {
@@ -264,6 +285,7 @@ async function pauseSession(msg) {
 }
 
 async function resumeSession(msg) {
+  dbg("resume_to_be", { sessionId: msg.sessionId });
   try {
     await backend("/session/resume", { sessionId: msg.sessionId });
   } catch (e) {
@@ -272,6 +294,7 @@ async function resumeSession(msg) {
 }
 
 async function stopSession(msg) {
+  dbg("stop_to_be", { sessionId: msg.sessionId });
   const sess = SESSIONS.get(msg.sessionId);
   if (sess?.es) sess.es.abort();
   SESSIONS.delete(msg.sessionId);
@@ -292,8 +315,11 @@ chrome.runtime.onConnect.addListener((port) => {
   }
   sess.port = port;
   console.log("[SubSync bg] port CONNECTED for session", sessionId);
+  dbg("port_connect", { sessionId });
   port.onDisconnect.addListener(() => {
-    console.log("[SubSync bg] port DISCONNECTED for session", sessionId, chrome.runtime.lastError?.message);
+    const reason = chrome.runtime.lastError?.message;
+    console.log("[SubSync bg] port DISCONNECTED for session", sessionId, reason);
+    dbg("port_disconnect", { sessionId, reason });
     if (sess.port === port) sess.port = null;
   });
 });

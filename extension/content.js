@@ -55,7 +55,23 @@
   const DBG = true;
   const log = (...a) => DBG && console.log("[SubSync]", ...a);
 
+  // Forward debug events to backend /debug/log so backend stdout becomes a
+  // single unified log stream. Non-blocking; failures swallowed silently.
+  const BACKEND_DBG_URL = "http://127.0.0.1:8765/debug/log";
+  function dbg(tag, extra) {
+    try {
+      fetch(BACKEND_DBG_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tag, frame: location.href, ...(extra || {}) }),
+        keepalive: true,
+        mode: "cors",
+      }).catch(() => {});
+    } catch {}
+  }
+
   log("content script loaded", { frame: location.href, top: window === top });
+  dbg("content_loaded", { top: window === top });
 
   window.addEventListener("message", (ev) => {
     if (ev.source !== window) return;
@@ -70,6 +86,7 @@
     if (candidateUrls.find((c) => c.url === url)) return;
     candidateUrls.push({ url, ts: Date.now() });
     log("candidate added:", url, "total=", candidateUrls.length);
+    dbg("candidate", { url, total: candidateUrls.length });
     if (candidateUrls.length > 32) candidateUrls.shift();
     maybeStart();
   }
@@ -88,15 +105,64 @@
 
   // ---------- video discovery ----------------------------------------------
 
-  function scanForVideo(root = document) {
-    const v = root.querySelector && root.querySelector("video");
-    if (v && !v.dataset.subsyncBound) bindVideo(v);
+  // Walk the frame's document AND any open shadow roots. Players like JW,
+  // Plyr, and some Shaka builds host the real <video> in a shadow tree, so
+  // a flat document.querySelector("video") misses it and we never bind seek.
+  function findAllVideos() {
+    const results = [];
+    const stack = [document];
+    const seen = new Set();
+    while (stack.length) {
+      const root = stack.pop();
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      if (!root.querySelectorAll) continue;
+      for (const v of root.querySelectorAll("video")) results.push(v);
+      for (const el of root.querySelectorAll("*")) {
+        if (el.shadowRoot) stack.push(el.shadowRoot);
+      }
+    }
+    return results;
+  }
+
+  // Prefer the video that's actually playing; among the rest, pick the
+  // largest visible one. Skip tiny elements (poster/preview tiles).
+  function pickBestVideo(videos) {
+    let best = null;
+    let bestScore = -Infinity;
+    for (const v of videos) {
+      const r = v.getBoundingClientRect();
+      if (r.width < 80 || r.height < 60) continue;
+      const playingBonus = !v.paused && !v.ended && v.readyState >= 2 ? 1e9 : 0;
+      const score = playingBonus + r.width * r.height;
+      if (score > bestScore) { bestScore = score; best = v; }
+    }
+    return best;
+  }
+
+  function setActiveVideo(v) {
+    if (!v || activeVideo === v) return;
+    log("activeVideo set", { src: v.currentSrc, w: v.clientWidth, h: v.clientHeight });
+    dbg("active_video", { src: v.currentSrc, w: v.clientWidth, h: v.clientHeight, paused: v.paused });
+    activeVideo = v;
+    attachOverlay(v);
+    maybeStart();
+  }
+
+  function rescan() {
+    const all = findAllVideos();
+    for (const v of all) bindVideo(v);
+    if (!activeVideo) {
+      const best = pickBestVideo(all) || all[0];
+      if (best) setActiveVideo(best);
+    }
   }
 
   function bindVideo(v) {
+    if (v.dataset.subsyncBound) return;
     v.dataset.subsyncBound = "1";
-    activeVideo = v;
     log("video element bound", { src: v.currentSrc, readyState: v.readyState });
+    dbg("bind_video", { src: v.currentSrc, readyState: v.readyState });
 
     // Debounce seek — Firefox often fires `seeked` twice back-to-back after
     // loadedmetadata, which would kill+restart ffmpeg twice and burn HLS tokens.
@@ -105,34 +171,65 @@
       if (seekTimer) clearTimeout(seekTimer);
       seekTimer = setTimeout(() => {
         seekTimer = null;
+        log("seek → backend", v.currentTime);
+        dbg("seek_action", { time: v.currentTime });
         sendAction("seek", { time: v.currentTime });
       }, 400);
     };
 
-    v.addEventListener("play", () => sendAction("resume"));
-    v.addEventListener("pause", () => sendAction("pause"));
-    v.addEventListener("seeked", debouncedSeek);
-    v.addEventListener("ended", () => sendAction("stop"));
-    v.addEventListener("loadedmetadata", () => maybeStart());
+    // `playing` switches activeVideo to whatever the user is actually
+    // watching, even if a hidden poster/preview was bound first.
+    v.addEventListener("playing", () => {
+      setActiveVideo(v);
+      sendAction("resume");
+    });
+    v.addEventListener("pause", () => {
+      if (v === activeVideo) sendAction("pause");
+    });
+    // `seeking` fires before media repositions; drop the buffered subtitles
+    // immediately so a stale line doesn't keep painting while the backend
+    // respawns its pipeline (which takes a couple of seconds).
+    v.addEventListener("seeking", () => {
+      if (v !== activeVideo) return;
+      log("seeking — clearing subtitle buffer");
+      dbg("seeking", { time: v.currentTime });
+      subtitleBuffer.length = 0;
+      if (overlayText) {
+        overlayText.textContent = "";
+        overlayText.style.opacity = "0";
+      }
+    });
+    v.addEventListener("seeked", () => {
+      if (v !== activeVideo) return;
+      debouncedSeek();
+    });
+    v.addEventListener("ended", () => {
+      if (v === activeVideo) sendAction("stop");
+    });
+    v.addEventListener("loadedmetadata", () => {
+      if (v === activeVideo) maybeStart();
+    });
 
-    // If <video> already has a usable src
     if (v.currentSrc) addCandidate(v.currentSrc);
 
-    attachOverlay(v);
-    maybeStart();
+    if (!activeVideo) setActiveVideo(v);
   }
 
   const mo = new MutationObserver((muts) => {
+    let needsRescan = false;
     for (const m of muts) {
       for (const n of m.addedNodes || []) {
         if (n.nodeType !== 1) continue;
-        if (n.tagName === "VIDEO") bindVideo(n);
-        else if (n.querySelector) {
-          const v = n.querySelector("video");
-          if (v && !v.dataset.subsyncBound) bindVideo(v);
+        if (
+          n.tagName === "VIDEO" ||
+          (n.querySelector && n.querySelector("video")) ||
+          n.shadowRoot
+        ) {
+          needsRescan = true;
         }
       }
     }
+    if (needsRescan) rescan();
   });
 
   function startObserver() {
@@ -141,7 +238,11 @@
       return;
     }
     mo.observe(document.body, { childList: true, subtree: true });
-    scanForVideo();
+    rescan();
+    // Some players replace their <video> after first paint (quality switch,
+    // ad slot, MSE remount). Re-scan a couple more times to catch them.
+    setTimeout(rescan, 1000);
+    setTimeout(rescan, 3000);
   }
   startObserver();
 
@@ -253,6 +354,12 @@
   function receiveSubtitle(payload) {
     if (!payload || typeof payload.text !== "string") return;
     subtitleBuffer.push(payload);
+    dbg("sub_recv", {
+      start: payload.start,
+      end: payload.end,
+      text: payload.text,
+      now: activeVideo ? activeVideo.currentTime : null,
+    });
     // Bound memory; drop oldest if we accumulate too many.
     if (subtitleBuffer.length > SUBTITLE_BUFFER_MAX) {
       subtitleBuffer.splice(0, subtitleBuffer.length - SUBTITLE_BUFFER_MAX);
@@ -313,9 +420,11 @@
     const url = pickBestUrl();
     if (!url) {
       log("maybeStart: no usable URL yet — candidates:", candidateUrls.map(c => c.url), "currentSrc:", activeVideo.currentSrc);
+      dbg("maybe_start_no_url", { candidates: candidateUrls.map(c => c.url), currentSrc: activeVideo.currentSrc });
       return;
     }
     log("maybeStart: starting session with url=", url);
+    dbg("maybe_start", { url, time: activeVideo.currentTime || 0 });
     sessionStarted = true;
     lastUrl = url;
 
