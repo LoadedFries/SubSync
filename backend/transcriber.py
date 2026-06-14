@@ -21,6 +21,11 @@ log = logging.getLogger("subsync.transcriber")
 SAMPLE_RATE = 16000
 WINDOW_SECONDS = 6.0
 WINDOW_SAMPLES = int(SAMPLE_RATE * WINDOW_SECONDS)
+# Words whose end falls inside the last STABILITY_S of the buffer are
+# withheld this cycle. The next window will see them again with more
+# trailing context — letting whisper revise interpretation — before we
+# finally emit them. Trades ~STABILITY_S of latency for no rewrites.
+STABILITY_S = 1.5
 
 
 @dataclass
@@ -28,6 +33,11 @@ class Segment:
     start: float  # seconds, absolute video timestamp
     end: float
     text: str
+    # Per-word timestamps (start, end, text), absolute video time. The
+    # frontend uses these to reveal words only as the playhead reaches them
+    # so the overlay tracks audio instead of flashing the whole sentence up
+    # front.
+    words: List[tuple] = field(default_factory=list)
 
 
 @dataclass
@@ -116,29 +126,55 @@ class Transcriber:
                 },
                 beam_size=1,
                 condition_on_previous_text=False,
-                word_timestamps=False,
+                word_timestamps=True,
             )
             raw = list(segments_iter)
             log.info("transcribe: raw_segments=%d", len(raw))
 
-        # Emit every segment that ends strictly after the last one we already
-        # shipped. We deliberately drop the "leave the trailing second alone"
-        # rule — during continuous dialogue every segment lives in that
-        # trailing second, so the rule starved the output. Dedupe by absolute
-        # end-time prevents replays when whisper sees the same speech across
-        # overlapping windows.
+        # Filter on the word level so we emit only words that are (a) not
+        # already committed and (b) old enough that whisper won't revise
+        # them next window. Then re-assemble per whisper-segment so the
+        # frontend sees clean non-overlapping subtitles that advance forward.
+        buffer_end_time = buffer_start_time + buffer_duration
+        stable_cutoff = buffer_end_time - STABILITY_S
         committed: List[Segment] = []
+        new_last_committed_end = state.last_committed_end
+        total_words = 0
+        kept_words_total = 0
+
         for seg in raw:
-            text = seg.text.strip()
+            words = getattr(seg, "words", None) or []
+            total_words += len(words)
+            kept: List[tuple[float, float, str]] = []
+            for w in words:
+                abs_word_start = buffer_start_time + w.start
+                abs_word_end = buffer_start_time + w.end
+                # Already committed in a prior window.
+                if abs_word_end <= state.last_committed_end + 0.05:
+                    continue
+                # In the unstable tail — let the next window revise.
+                if abs_word_end > stable_cutoff:
+                    continue
+                kept.append((abs_word_start, abs_word_end, w.word))
+            if not kept:
+                continue
+            text = "".join(t for _, _, t in kept).strip()
             if not text:
                 continue
-            abs_start = buffer_start_time + seg.start
-            abs_end = buffer_start_time + seg.end
-            if abs_end <= state.last_committed_end + 0.05:
-                continue
-            committed.append(Segment(start=abs_start, end=abs_end, text=text))
-            state.last_committed_end = abs_end
+            abs_start = kept[0][0]
+            abs_end = kept[-1][1]
+            committed.append(
+                Segment(start=abs_start, end=abs_end, text=text, words=kept)
+            )
+            kept_words_total += len(kept)
+            if abs_end > new_last_committed_end:
+                new_last_committed_end = abs_end
+
+        state.last_committed_end = new_last_committed_end
 
         if committed:
-            log.info("transcribe: committed=%d", len(committed))
+            log.info(
+                "transcribe: words=%d kept=%d committed=%d last_end=%.2f",
+                total_words, kept_words_total, len(committed), state.last_committed_end,
+            )
         return committed

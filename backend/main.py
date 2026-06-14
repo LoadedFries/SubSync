@@ -177,6 +177,14 @@ async def _worker(session: Session) -> None:
                     "start": round(seg.start, 3),
                     "end": round(seg.end, 3),
                     "text": seg.text,
+                    "words": [
+                        {
+                            "start": round(ws, 3),
+                            "end": round(we, 3),
+                            "text": wt,
+                        }
+                        for (ws, we, wt) in (seg.words or [])
+                    ],
                 }
                 session.broadcast(payload)
     except asyncio.CancelledError:
