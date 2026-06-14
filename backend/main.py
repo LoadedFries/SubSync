@@ -93,6 +93,11 @@ class Session:
     paused: bool = False
     closed: bool = False
     current_time: float = 0.0
+    # Liveness clock for the reaper. Bumped on subscriber connect, on every
+    # SSE event yielded to a subscriber, and on subscriber disconnect.
+    # Reaper destroys sessions where subscribers == [] AND now - this >
+    # IDLE_TIMEOUT_S.
+    last_active_at: float = field(default_factory=time.monotonic)
 
     def broadcast(self, payload: Dict) -> None:
         for q in self.subscribers:
@@ -113,6 +118,14 @@ class Session:
 SESSIONS: Dict[str, Session] = {}
 TRANSCRIBER: Optional[Transcriber] = None
 
+# Reaper config. The reaper task walks SESSIONS every REAPER_INTERVAL_S
+# seconds and destroys any session that has no SSE subscribers and hasn't
+# seen activity for IDLE_TIMEOUT_S seconds. Catches tabs-closed-without-stop
+# cases (MV3 service worker death, browser crash, force-quit) so abandoned
+# pipelines don't keep hammering the CDN.
+IDLE_TIMEOUT_S = 120.0
+REAPER_INTERVAL_S = 30.0
+
 
 # --- lifecycle --------------------------------------------------------------
 
@@ -130,10 +143,18 @@ async def lifespan(app: FastAPI):
         language=language,
     )
     log.info("subsync ready")
-    yield
-    # Shutdown: tear everything down
-    for sid in list(SESSIONS.keys()):
-        await _destroy_session(sid)
+    reaper_task = asyncio.create_task(_reaper_loop())
+    try:
+        yield
+    finally:
+        reaper_task.cancel()
+        try:
+            await reaper_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        # Shutdown: tear everything down
+        for sid in list(SESSIONS.keys()):
+            await _destroy_session(sid)
 
 
 app = FastAPI(title="SubSync", lifespan=lifespan)
@@ -193,7 +214,20 @@ async def _worker(session: Session) -> None:
     except Exception:
         log.exception("[%s] worker crashed", session.id)
     finally:
-        log.info("[%s] worker exit", session.id)
+        log.info("[%s] worker exit (closed=%s)", session.id, session.closed)
+        # If we exited naturally (EOF, no-audio timeout, or crash), the
+        # caller isn't going to tear us down — kill the pipeline ourselves
+        # so the HLS fetcher stops eating bandwidth. _destroy_session sets
+        # session.closed = True before cancelling, so we use that as the
+        # signal that the canceller is already cleaning up.
+        if not session.closed:
+            session.closed = True
+            try:
+                await _teardown_pipeline(session)
+            except Exception:
+                log.exception("[%s] worker-exit teardown failed", session.id)
+            # Make the dead session immediately reapable.
+            session.last_active_at = 0.0
 
 
 def _spawn_stream(session: Session, start_time: float) -> None:
@@ -272,6 +306,36 @@ async def _destroy_session(session_id: str) -> None:
             pass
     # Tell each connected SSE consumer to close cleanly.
     session.broadcast({"_eof": True})
+
+
+async def _reaper_loop() -> None:
+    """Destroy sessions that have no live SSE consumers and have been idle
+    longer than IDLE_TIMEOUT_S. This is the safety net for tabs closed
+    without /session/stop being delivered."""
+    log.info(
+        "reaper started interval=%.0fs idle_timeout=%.0fs",
+        REAPER_INTERVAL_S, IDLE_TIMEOUT_S,
+    )
+    try:
+        while True:
+            await asyncio.sleep(REAPER_INTERVAL_S)
+            now = time.monotonic()
+            victims = []
+            for sid, sess in SESSIONS.items():
+                if sess.subscribers:
+                    continue
+                idle = now - sess.last_active_at
+                if idle > IDLE_TIMEOUT_S:
+                    victims.append((sid, idle))
+            for sid, idle in victims:
+                log.info("[%s] reaping idle session (idle=%.0fs)", sid, idle)
+                try:
+                    await _destroy_session(sid)
+                except Exception:
+                    log.exception("[%s] reap failed", sid)
+    except asyncio.CancelledError:
+        log.info("reaper stopped")
+        raise
 
 
 # --- endpoints --------------------------------------------------------------
@@ -439,11 +503,13 @@ async def session_stream(request: Request, sessionId: str):
 
     queue: asyncio.Queue = asyncio.Queue(maxsize=256)
     session.subscribers.append(queue)
+    session.last_active_at = time.monotonic()
     log.info("[%s] SSE subscribe (subscribers=%d)", session.id, len(session.subscribers))
 
     async def event_gen():
         try:
             yield {"event": "open", "data": "{}"}
+            session.last_active_at = time.monotonic()
             while True:
                 if await request.is_disconnected():
                     break
@@ -451,23 +517,65 @@ async def session_stream(request: Request, sessionId: str):
                     payload = await asyncio.wait_for(queue.get(), timeout=10.0)
                 except asyncio.TimeoutError:
                     yield {"event": "ping", "data": "{}"}
+                    session.last_active_at = time.monotonic()
                     continue
                 if isinstance(payload, dict) and payload.get("_eof"):
                     yield {"event": "end", "data": "{}"}
                     break
                 import json
                 yield {"event": "subtitle", "data": json.dumps(payload)}
+                session.last_active_at = time.monotonic()
         finally:
             try:
                 session.subscribers.remove(queue)
             except ValueError:
                 pass
+            # Subscriber gone — start the idle clock from now so the reaper
+            # waits the full IDLE_TIMEOUT_S from disconnect (not from the
+            # last yielded event) before destroying.
+            session.last_active_at = time.monotonic()
             log.info(
                 "[%s] SSE unsubscribe (subscribers=%d)",
                 session.id, len(session.subscribers),
             )
 
     return EventSourceResponse(event_gen())
+
+
+# --- admin / debug endpoints ----------------------------------------------
+
+@app.get("/debug/sessions")
+async def debug_sessions():
+    """Snapshot of active sessions — handy for spotting zombies via curl."""
+    now = time.monotonic()
+    rows = []
+    for sess in SESSIONS.values():
+        url = sess.url or ""
+        rows.append({
+            "id": sess.id,
+            "url": (url[:60] + "...") if len(url) > 63 else url,
+            "paused": sess.paused,
+            "closed": sess.closed,
+            "subscribers": len(sess.subscribers),
+            "idle_s": round(now - sess.last_active_at, 1),
+            "current_time": round(sess.current_time, 2),
+            "has_worker": sess.worker is not None and not sess.worker.done(),
+            "has_stream": sess.stream is not None,
+            "has_fetcher": sess.fetcher is not None,
+        })
+    return {"count": len(rows), "sessions": rows}
+
+
+@app.post("/debug/cleanup")
+async def debug_cleanup():
+    """Nuke every session. Safety valve for when the reaper missed something."""
+    sids = list(SESSIONS.keys())
+    for sid in sids:
+        try:
+            await _destroy_session(sid)
+        except Exception:
+            log.exception("[%s] cleanup destroy failed", sid)
+    return {"ok": True, "destroyed": sids}
 
 
 if __name__ == "__main__":
