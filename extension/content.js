@@ -38,6 +38,34 @@
   const SHOW_GRACE_BEFORE = 0.3;
   const SHOW_GRACE_AFTER = 1.0;
 
+  // ---- Skip-ahead with self-tuning seekOffset ------------------------------
+  // When the user (or we) seek to video-time T, we don't ask the backend to
+  // restart at T — we ask it to restart at T + seekOffset. While the pipeline
+  // spins up (taking ~L wall-seconds), the video plays forward L video-seconds.
+  // If seekOffset ≈ L, the first subtitle from the new pipeline lands exactly
+  // when the video reaches that timestamp — in sync, no oscillation.
+  //
+  // The cost: we lose transcription of [T, T+seekOffset] on every restart,
+  // which the UI couldn't have displayed in time anyway.
+  //
+  // seekOffset self-tunes: we measure wall-clock from "seek sent" → "first
+  // sub arrives" and slide seekOffset toward that measurement. Persisted in
+  // localStorage so subsequent sessions start pre-calibrated for this machine.
+  const OFFSET_UPDATE_DEADZONE_S = 0.5;   // ignore tiny measurement noise
+  const OFFSET_UPDATE_ALPHA = 0.5;        // EMA weight on new measurement
+  const OFFSET_MIN_S = 0.0;
+  const OFFSET_MAX_S = 20.0;              // sanity cap; bail-out for absurd L
+  const PLAYING_RESUME_COOLDOWN_MS = 1500; // gap between seek and "playing" — see playing handler
+  let seekOffset = 3.0;                   // seed; overwritten from localStorage below
+  try {
+    const stored = parseFloat(localStorage.getItem("subsync.seekOffset") || "");
+    if (Number.isFinite(stored) && stored >= OFFSET_MIN_S && stored <= OFFSET_MAX_S) {
+      seekOffset = stored;
+    }
+  } catch {}
+  let lastRestartAt = 0;                  // performance.now() of last seek/start/resume
+  let firstSubMeasured = false;           // gate so we only measure L once per restart
+
   let bgPort = null;
 
   // Vertical offset (in px) applied to the subtitle text so the user can
@@ -72,6 +100,27 @@
 
   log("content script loaded", { frame: location.href, top: window === top });
   dbg("content_loaded", { top: window === top });
+
+  // Bumped every time the backend pipeline is (re)spawned (start/seek/resume).
+  // Anchors the L measurement and lets the playing handler distinguish
+  // "resume from pause" from "playing fires right after seeked".
+  function markRestart(reason) {
+    lastRestartAt = performance.now();
+    firstSubMeasured = false;
+    if (reason) dbg("pipeline_restart", { reason, seekOffset });
+  }
+
+  // Add seekOffset, clamp at duration-1 for VOD. Live (duration=Infinity) or
+  // pre-metadata (duration=NaN) just gets the raw addition — backend HLS
+  // fetcher will surface any past-live-edge error.
+  function computeTargetTime(rawTime) {
+    const target = rawTime + seekOffset;
+    const dur = activeVideo ? activeVideo.duration : NaN;
+    if (Number.isFinite(dur) && dur > 0) {
+      return Math.min(target, Math.max(rawTime, dur - 1));
+    }
+    return target;
+  }
 
   window.addEventListener("message", (ev) => {
     if (ev.source !== window) return;
@@ -171,17 +220,29 @@
       if (seekTimer) clearTimeout(seekTimer);
       seekTimer = setTimeout(() => {
         seekTimer = null;
-        log("seek → backend", v.currentTime);
-        dbg("seek_action", { time: v.currentTime });
-        sendAction("seek", { time: v.currentTime });
+        const raw = v.currentTime;
+        const target = computeTargetTime(raw);
+        log("seek → backend", { raw, target, seekOffset });
+        dbg("seek_action", { raw, target, seekOffset });
+        markRestart("user_seek");
+        sendAction("seek", { time: target });
       }, 400);
     };
 
     // `playing` switches activeVideo to whatever the user is actually
-    // watching, even if a hidden poster/preview was bound first.
+    // watching. It fires on initial play, after pause/buffering, AND right
+    // after a seek — so we gate the pipeline restart by checking the time
+    // since the last restart. If a seek just restarted us, skip; otherwise
+    // this is a genuine resume-from-pause and we want skip-ahead semantics.
     v.addEventListener("playing", () => {
       setActiveVideo(v);
-      sendAction("resume");
+      const sinceRestart = performance.now() - lastRestartAt;
+      if (!sessionStarted || sinceRestart < PLAYING_RESUME_COOLDOWN_MS) return;
+      const raw = v.currentTime;
+      const target = computeTargetTime(raw);
+      dbg("resume_via_seek", { raw, target, seekOffset, sinceRestart });
+      markRestart("resume_via_seek");
+      sendAction("seek", { time: target });
     });
     v.addEventListener("pause", () => {
       if (v === activeVideo) sendAction("pause");
@@ -354,6 +415,27 @@
   function receiveSubtitle(payload) {
     if (!payload || typeof payload.text !== "string") return;
     subtitleBuffer.push(payload);
+    // Self-tune seekOffset. The first sub after each restart tells us the
+    // actual pipeline latency L on this machine for these conditions.
+    // Slide seekOffset toward L (EMA) unless the new measurement is
+    // basically the same as the current offset (deadzone — no point
+    // thrashing the persisted value on insignificant noise).
+    if (!firstSubMeasured && lastRestartAt > 0) {
+      const measuredL = (performance.now() - lastRestartAt) / 1000;
+      firstSubMeasured = true;
+      const delta = measuredL - seekOffset;
+      if (Math.abs(delta) > OFFSET_UPDATE_DEADZONE_S) {
+        let next = seekOffset + OFFSET_UPDATE_ALPHA * delta;
+        if (next < OFFSET_MIN_S) next = OFFSET_MIN_S;
+        if (next > OFFSET_MAX_S) next = OFFSET_MAX_S;
+        const prev = seekOffset;
+        seekOffset = next;
+        try { localStorage.setItem("subsync.seekOffset", String(seekOffset)); } catch {}
+        dbg("seek_offset_update", { measuredL, prev, next: seekOffset });
+      } else {
+        dbg("seek_offset_stable", { measuredL, seekOffset });
+      }
+    }
     dbg("sub_recv", {
       start: payload.start,
       end: payload.end,
@@ -423,8 +505,10 @@
       dbg("maybe_start_no_url", { candidates: candidateUrls.map(c => c.url), currentSrc: activeVideo.currentSrc });
       return;
     }
-    log("maybeStart: starting session with url=", url);
-    dbg("maybe_start", { url, time: activeVideo.currentTime || 0 });
+    const raw = activeVideo.currentTime || 0;
+    const target = computeTargetTime(raw);
+    log("maybeStart: starting session with url=", url, { raw, target, seekOffset });
+    dbg("maybe_start", { url, raw, target, seekOffset });
     sessionStarted = true;
     lastUrl = url;
 
@@ -436,12 +520,14 @@
         url,
         pageUrl: location.href,
         userAgent: navigator.userAgent,
-        startTime: activeVideo.currentTime || 0,
+        startTime: target,
       },
       (resp) => {
         if (chrome.runtime.lastError || !resp || !resp.ok) {
           console.warn("[SubSync] start failed:", chrome.runtime.lastError, resp);
           sessionStarted = false;
+        } else {
+          markRestart("session_start");
         }
       }
     );
