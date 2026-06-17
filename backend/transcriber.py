@@ -72,7 +72,10 @@ class Transcriber:
         state.last_committed_end = base_time
 
     def push_and_transcribe(
-        self, state: SessionState, pcm: np.ndarray
+        self,
+        state: SessionState,
+        pcm: np.ndarray,
+        language: str | None = None,
     ) -> List[Segment]:
         """
         Append `pcm` (float32, 16kHz mono) to the session buffer, run whisper on
@@ -113,22 +116,41 @@ class Transcriber:
         if rms < 0.0005:
             return []
 
+        # Normalize to Whisper's expected code. Google's "zh-CN" / "zh-TW"
+        # collapse to "zh"; anything Whisper doesn't recognize triggers a
+        # one-shot retry with auto-detect rather than crashing the worker.
+        use_lang = language or self.language
+        if use_lang:
+            use_lang = use_lang.split("-")[0]
+        transcribe_kwargs = dict(
+            vad_filter=True,
+            vad_parameters={
+                "threshold": 0.25,           # default 0.5 — be more permissive
+                "min_speech_duration_ms": 150,
+                "min_silence_duration_ms": 500,
+                "speech_pad_ms": 200,
+            },
+            beam_size=1,
+            condition_on_previous_text=False,
+            word_timestamps=True,
+        )
         with self._lock:
-            segments_iter, _info = self.model.transcribe(
-                state.buffer,
-                language=self.language,
-                vad_filter=True,
-                vad_parameters={
-                    "threshold": 0.25,           # default 0.5 — be more permissive
-                    "min_speech_duration_ms": 150,
-                    "min_silence_duration_ms": 500,
-                    "speech_pad_ms": 200,
-                },
-                beam_size=1,
-                condition_on_previous_text=False,
-                word_timestamps=True,
-            )
-            raw = list(segments_iter)
+            try:
+                segments_iter, _info = self.model.transcribe(
+                    state.buffer, language=use_lang, **transcribe_kwargs
+                )
+                raw = list(segments_iter)
+            except ValueError as e:
+                if use_lang is None:
+                    raise
+                log.warning(
+                    "transcribe: language=%r rejected (%s) — retrying with auto-detect",
+                    use_lang, e,
+                )
+                segments_iter, _info = self.model.transcribe(
+                    state.buffer, language=None, **transcribe_kwargs
+                )
+                raw = list(segments_iter)
             log.info("transcribe: raw_segments=%d", len(raw))
 
         # Filter on the word level so we emit only words that are (a) not

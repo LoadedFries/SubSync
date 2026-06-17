@@ -20,11 +20,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 from dotenv import load_dotenv
@@ -36,6 +37,8 @@ from sse_starlette.sse import EventSourceResponse
 # Load backend/.env so HOST/PORT/WHISPER_* etc. are picked up automatically.
 # Shell env vars still win — dotenv only sets keys that aren't already set.
 load_dotenv()
+
+from deep_translator import GoogleTranslator
 
 from hls_fetcher import HlsFetcher
 from stream_manager import FFmpegStream, StreamConfig
@@ -61,11 +64,20 @@ class StartRequest(BaseModel):
     #              raw MPEG-TS bytes into ffmpeg via stdin. Works on CDNs
     #              that reject ffmpeg's TLS/Range behavior.
     mode: str = "py_fetch"
+    # ISO-639-1 source language hint for Whisper. None → auto-detect.
+    sourceLanguage: Optional[str] = None
+    # ISO-639-1 target language for GoogleTranslator. None / empty →
+    # translation is skipped and original-language text is broadcast as-is.
+    targetLanguage: Optional[str] = None
 
 
 class SeekRequest(BaseModel):
     sessionId: str
     time: float
+    # Optional language override — pipelines that restart on seek apply the
+    # newest popup values so a lang change "takes effect on next seek".
+    sourceLanguage: Optional[str] = None
+    targetLanguage: Optional[str] = None
 
 
 class SimpleSessionRequest(BaseModel):
@@ -98,6 +110,21 @@ class Session:
     # Reaper destroys sessions where subscribers == [] AND now - this >
     # IDLE_TIMEOUT_S.
     last_active_at: float = field(default_factory=time.monotonic)
+    # Per-session language config (chosen from the popup, ridden along on
+    # /session/start). None on source = Whisper auto-detect; None / "" on
+    # target = skip the translation hop entirely.
+    source_language: Optional[str] = None
+    target_language: Optional[str] = None
+    # Running sentence buffer. The worker accumulates whisper Segments into
+    # one display-ready sentence here; _flush_pending translates + broadcasts
+    # it as a single SSE event when (a) the running sentence ends on
+    # terminal punctuation, (b) the next chunk can't be merged in, or
+    # (c) STALL_FLUSH_S elapses with no new chunk.
+    pending_text: str = ""
+    pending_start: float = 0.0
+    pending_end: float = 0.0
+    pending_words: List[Any] = field(default_factory=list)
+    pending_updated_at: float = 0.0
 
     def broadcast(self, payload: Dict) -> None:
         for q in self.subscribers:
@@ -125,6 +152,17 @@ TRANSCRIBER: Optional[Transcriber] = None
 # pipelines don't keep hammering the CDN.
 IDLE_TIMEOUT_S = 120.0
 REAPER_INTERVAL_S = 30.0
+
+# Sentence-merge knobs (moved here from the old content.js logic). Whisper
+# emits small bites of new text per window; we glue them into sentences in
+# the worker so each SSE event carries a finalized translation-ready unit.
+MERGE_GAP_S = 1.2
+MAX_SENTENCE_CHARS = 100
+SENTENCE_END_RE = re.compile(r'[.!?]["\')\]]?\s*$')
+# If no new whisper chunk shows up for this long, flush whatever's pending
+# anyway — speaker probably paused, and we don't want the line stuck for
+# minutes waiting for punctuation.
+STALL_FLUSH_S = 2.0
 
 
 # --- lifecycle --------------------------------------------------------------
@@ -170,44 +208,147 @@ app.add_middleware(
 
 # --- internals --------------------------------------------------------------
 
+def _translate_sync(text: str, src: Optional[str], tgt: str) -> str:
+    """Blocking translate call. Run via asyncio.to_thread from async code."""
+    return GoogleTranslator(source=src or "auto", target=tgt).translate(text)
+
+
+async def _translate(text: str, src: Optional[str], tgt: Optional[str]) -> str:
+    """Translate `text` from `src` (None → auto) into `tgt`.
+
+    Returns `text` unchanged when the target is empty, when src == tgt, or
+    when the translator call throws (network, rate-limit, lang unsupported).
+    The fallback path keeps subtitles flowing even if translation breaks.
+    """
+    if not tgt:
+        return text
+    if src and src == tgt:
+        return text
+    if not text.strip():
+        return text
+    try:
+        out = await asyncio.to_thread(_translate_sync, text, src, tgt)
+        return out if isinstance(out, str) and out else text
+    except Exception:
+        log.exception("translate failed (src=%r tgt=%r): %r", src, tgt, text[:80])
+        return text
+
+
+async def _flush_pending(session: Session) -> None:
+    """Translate and broadcast the running sentence, then clear it."""
+    if not session.pending_text:
+        return
+    text = session.pending_text
+    translated = await _translate(text, session.source_language, session.target_language)
+    payload = {
+        "start": round(session.pending_start, 3),
+        "end": round(session.pending_end, 3),
+        "text": translated,
+        "words": [
+            {
+                "start": round(ws, 3),
+                "end": round(we, 3),
+                "text": wt,
+            }
+            for (ws, we, wt) in (session.pending_words or [])
+        ],
+    }
+    session.broadcast(payload)
+    session.pending_text = ""
+    session.pending_start = 0.0
+    session.pending_end = 0.0
+    session.pending_words = []
+    session.pending_updated_at = 0.0
+
+
 async def _worker(session: Session) -> None:
     """Pull PCM chunks from the ffmpeg queue, feed whisper, push subtitles out."""
     assert TRANSCRIBER is not None
-    log.info("[%s] worker started base=%.3f", session.id, session.state.base_time)
+    log.info(
+        "[%s] worker started base=%.3f src=%r tgt=%r",
+        session.id, session.state.base_time,
+        session.source_language, session.target_language,
+    )
+    # 30 s without any audio chunk means the pipeline is dead. We wake up
+    # every STALL_FLUSH_S seconds to flush stale pending sentences though,
+    # so the timeout is split into many small waits.
+    NO_AUDIO_KILL_S = 30.0
+    last_chunk_at = time.monotonic()
     try:
         while not session.closed:
             assert session.stream is not None
             try:
-                chunk = await asyncio.wait_for(session.stream.queue.get(), timeout=30.0)
+                chunk = await asyncio.wait_for(
+                    session.stream.queue.get(), timeout=STALL_FLUSH_S
+                )
             except asyncio.TimeoutError:
-                log.warning("[%s] no audio for 30s — ending", session.id)
-                break
+                # No new chunk arrived — flush anything pending so the user
+                # sees the partial sentence instead of it sitting in limbo.
+                if (
+                    session.pending_text
+                    and time.monotonic() - session.pending_updated_at >= STALL_FLUSH_S
+                ):
+                    await _flush_pending(session)
+                if time.monotonic() - last_chunk_at > NO_AUDIO_KILL_S:
+                    log.warning(
+                        "[%s] no audio for %.0fs — ending",
+                        session.id, NO_AUDIO_KILL_S,
+                    )
+                    break
+                continue
             if chunk is None:
                 log.info("[%s] ffmpeg eof", session.id)
                 break
+            last_chunk_at = time.monotonic()
 
             # Run whisper off the event loop — it's CPU-heavy.
             segments = await asyncio.to_thread(
-                TRANSCRIBER.push_and_transcribe, session.state, chunk
+                TRANSCRIBER.push_and_transcribe,
+                session.state,
+                chunk,
+                session.source_language,
             )
             # Track approximate playback time for resume after pause.
             session.current_time = session.state.last_committed_end
 
             for seg in segments:
-                payload = {
-                    "start": round(seg.start, 3),
-                    "end": round(seg.end, 3),
-                    "text": seg.text,
-                    "words": [
-                        {
-                            "start": round(ws, 3),
-                            "end": round(we, 3),
-                            "text": wt,
-                        }
-                        for (ws, we, wt) in (seg.words or [])
-                    ],
-                }
-                session.broadcast(payload)
+                seg_text = (seg.text or "").strip()
+                if not seg_text:
+                    continue
+                gap = (
+                    seg.start - session.pending_end
+                    if session.pending_text else float("inf")
+                )
+                would_fit = (
+                    bool(session.pending_text)
+                    and len(session.pending_text) + 1 + len(seg_text) <= MAX_SENTENCE_CHARS
+                )
+                sentence_ended = bool(
+                    session.pending_text
+                    and SENTENCE_END_RE.search(session.pending_text)
+                )
+                can_extend = (
+                    bool(session.pending_text)
+                    and gap < MERGE_GAP_S
+                    and would_fit
+                    and not sentence_ended
+                )
+                if can_extend:
+                    merged = (session.pending_text + " " + seg_text).strip()
+                    session.pending_text = re.sub(r"\s+", " ", merged)
+                    session.pending_end = seg.end
+                    if seg.words:
+                        session.pending_words.extend(seg.words)
+                else:
+                    if session.pending_text:
+                        await _flush_pending(session)
+                    session.pending_text = seg_text
+                    session.pending_start = seg.start
+                    session.pending_end = seg.end
+                    session.pending_words = list(seg.words or [])
+                session.pending_updated_at = time.monotonic()
+                if SENTENCE_END_RE.search(session.pending_text):
+                    await _flush_pending(session)
     except asyncio.CancelledError:
         log.info("[%s] worker cancelled", session.id)
         raise
@@ -215,6 +356,11 @@ async def _worker(session: Session) -> None:
         log.exception("[%s] worker crashed", session.id)
     finally:
         log.info("[%s] worker exit (closed=%s)", session.id, session.closed)
+        # Don't leave a half-formed sentence hanging on natural exit.
+        try:
+            await _flush_pending(session)
+        except Exception:
+            log.exception("[%s] final flush failed", session.id)
         # If we exited naturally (EOF, no-audio timeout, or crash), the
         # caller isn't going to tear us down — kill the pipeline ourselves
         # so the HLS fetcher stops eating bandwidth. _destroy_session sets
@@ -420,9 +566,13 @@ async def session_start(req: StartRequest):
     if TRANSCRIBER is None:
         raise HTTPException(503, "model not ready")
 
-    # If a session with this id already exists, tear it down first.
-    if req.sessionId in SESSIONS:
-        await _destroy_session(req.sessionId)
+    # One session per user, period. Any existing session — same id or not —
+    # gets torn down before we spawn the new one. Multi-frame players (HLS
+    # iframes, ad slots that remount the player) used to leak siblings here;
+    # this is the hard guarantee against zombies the user asked for.
+    for sid in list(SESSIONS.keys()):
+        log.info("[%s] destroying prior session for single-session policy", sid)
+        await _destroy_session(sid)
 
     session = Session(
         id=req.sessionId,
@@ -430,6 +580,8 @@ async def session_start(req: StartRequest):
         headers=req.headers,
         state=SessionState(base_time=req.startTime),
         mode=req.mode,
+        source_language=req.sourceLanguage or None,
+        target_language=req.targetLanguage or None,
     )
     SESSIONS[req.sessionId] = session
 
@@ -443,6 +595,17 @@ async def session_seek(req: SeekRequest):
     session = SESSIONS.get(req.sessionId)
     if not session:
         raise HTTPException(404, "no such session")
+    # Discard anything mid-translation from the previous run — the langs
+    # might have just changed and the pending sentence belongs to the old
+    # pipeline anyway.
+    session.pending_text = ""
+    session.pending_start = 0.0
+    session.pending_end = 0.0
+    session.pending_words = []
+    session.pending_updated_at = 0.0
+    # Pick up the latest popup selections so a lang change takes effect now.
+    session.source_language = req.sourceLanguage or None
+    session.target_language = req.targetLanguage or None
     await _teardown_pipeline(session)
     if session.worker:
         session.worker.cancel()
@@ -559,6 +722,8 @@ async def debug_sessions():
             "subscribers": len(sess.subscribers),
             "idle_s": round(now - sess.last_active_at, 1),
             "current_time": round(sess.current_time, 2),
+            "source_language": sess.source_language,
+            "target_language": sess.target_language,
             "has_worker": sess.worker is not None and not sess.worker.done(),
             "has_stream": sess.stream is not None,
             "has_fetcher": sess.fetcher is not None,

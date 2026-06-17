@@ -39,6 +39,59 @@
         border-radius: 3px;
         font-size: 12px;
       }
+      .lang {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid #2a2e35;
+      }
+      .lang label {
+        display: block;
+        color: #aab0b6;
+        margin: 8px 0 4px;
+        font-size: 12px;
+      }
+      .lang select,
+      .lang input[type="number"] {
+        width: 100%;
+        background: #1f2227;
+        color: #e8eaed;
+        border: 1px solid #2e333b;
+        padding: 5px 6px;
+        border-radius: 4px;
+        font: inherit;
+        box-sizing: border-box;
+      }
+      .offset-row {
+        display: flex;
+        gap: 6px;
+        align-items: stretch;
+      }
+      .offset-row input { flex: 1; }
+      .offset-row button {
+        width: 32px;
+        background: #1f2227;
+        color: #e8eaed;
+        border: 1px solid #2e333b;
+        border-radius: 4px;
+        cursor: pointer;
+        font: inherit;
+      }
+      .offset-row button:hover { background: #2a2f37; }
+      .offset-hint {
+        color: #6b7077;
+        font-size: 10.5px;
+        margin: 4px 0 0;
+      }
+      .hint {
+        margin-top: 10px;
+        color: #6b7077;
+        font-size: 11px;
+        line-height: 1.4;
+      }
+      .saved-flash {
+        color: #5fdb8a;
+        font-weight: 500;
+      }
     </style>
   </head>
   <body>
@@ -48,6 +101,29 @@
     <div class="row" style="margin-top: 10px; color: #6b7077; font-size: 11px;">
       Local backend expected at <code>127.0.0.1:8765</code>.
     </div>
+
+    <div class="lang">
+      <label for="src">Content language</label>
+      <select id="src">
+        <option value="">General (auto)</option>
+      </select>
+
+      <label for="tgt">Translate to</label>
+      <select id="tgt">
+        <option value="">Don't translate</option>
+      </select>
+
+      <label for="offset">Subtitle delay (s)</label>
+      <div class="offset-row">
+        <button id="offset-minus" type="button" title="−0.5 s">−</button>
+        <input id="offset" type="number" step="0.1" min="-15" max="15" value="0" />
+        <button id="offset-plus" type="button" title="+0.5 s">+</button>
+      </div>
+      <p class="offset-hint">+ shows subtitles later · − shows them earlier · live</p>
+
+      <p class="hint"><span id="save-status"></span>Languages take effect on next play / seek. Delay updates live.</p>
+    </div>
+
     <script src="popup.js"></script>
   </body>
 </html>

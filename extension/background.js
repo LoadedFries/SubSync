@@ -221,7 +221,7 @@ function handleSSEEvent(sessionId, raw) {
 // ---------- session lifecycle ---------------------------------------------
 
 async function startSession(msg, sender) {
-  const { sessionId, url, startTime, pageUrl, userAgent } = msg;
+  const { sessionId, url, startTime, pageUrl, userAgent, sourceLanguage, targetLanguage } = msg;
   const headers = lookupHeaders(url);
   if (Object.keys(headers).length === 0) {
     console.warn(
@@ -240,12 +240,21 @@ async function startSession(msg, sender) {
   }
   try {
     console.log("[SubSync bg] POST /session/start", sessionId);
-    dbg("start_session", { sessionId, url, startTime: startTime || 0, hdrKeys: Object.keys(headers) });
+    dbg("start_session", {
+      sessionId,
+      url,
+      startTime: startTime || 0,
+      hdrKeys: Object.keys(headers),
+      sourceLanguage: sourceLanguage || null,
+      targetLanguage: targetLanguage || null,
+    });
     await backend("/session/start", {
       sessionId,
       url,
       headers,
       startTime: startTime || 0,
+      sourceLanguage: sourceLanguage || null,
+      targetLanguage: targetLanguage || null,
     });
     console.log("[SubSync bg] /session/start OK");
   } catch (e) {
@@ -266,9 +275,19 @@ async function startSession(msg, sender) {
 }
 
 async function seekSession(msg) {
-  dbg("seek_to_be", { sessionId: msg.sessionId, time: msg.time });
+  dbg("seek_to_be", {
+    sessionId: msg.sessionId,
+    time: msg.time,
+    sourceLanguage: msg.sourceLanguage ?? null,
+    targetLanguage: msg.targetLanguage ?? null,
+  });
   try {
-    await backend("/session/seek", { sessionId: msg.sessionId, time: msg.time });
+    await backend("/session/seek", {
+      sessionId: msg.sessionId,
+      time: msg.time,
+      sourceLanguage: msg.sourceLanguage ?? null,
+      targetLanguage: msg.targetLanguage ?? null,
+    });
   } catch (e) {
     console.warn("[SubSync bg] seek:", e);
     dbg("seek_failed", { sessionId: msg.sessionId, error: String(e) });

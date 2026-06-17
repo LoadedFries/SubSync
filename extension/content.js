@@ -42,17 +42,58 @@
   const SHOW_GRACE_BEFORE = 2.0;
   const SHOW_GRACE_AFTER = 0.0;
 
-  // Sentence-merge knobs. The backend's stability-buffered transcriber
-  // emits small bites of new text per window — to avoid the overlay
-  // flickering through a few words at a time, we merge consecutive bites
-  // whose gap is small enough to be part of the same utterance. Once the
-  // running sentence gets too long, we force a cut so it doesn't grow
-  // into an unreadable wall of text.
-  const MERGE_GAP_S = 1.2;
-  const MAX_SENTENCE_CHARS = 100;
-  // If the running sentence already ends with a terminal punctuation mark,
-  // start a new entry on the next chunk no matter how small the gap.
-  const SENTENCE_END_RE = /[.!?]["')\]]?\s*$/;
+  // Per-session language config keys (managed from popup.html). The backend
+  // does the sentence-merge + translation, so the frontend just plays each
+  // SSE event as-is.
+  const SRC_LANG_KEY = "subsync.srcLang";
+  const TGT_LANG_KEY = "subsync.tgtLang";
+  // User-tunable subtitle delay in seconds. Positive = subs appear later;
+  // negative = subs appear earlier. Updated live via chrome.storage.onChanged.
+  const SUBTITLE_OFFSET_KEY = "subsync.subtitleOffsetS";
+  let subtitleOffsetS = 0;
+
+  // How long the page can be without ANY <video> before we tear down the
+  // backend session. Short enough to free server resources quickly when the
+  // user navigates an SPA away from a video page, long enough that a player
+  // remounting its <video> mid-stream doesn't kill the session.
+  const NO_VIDEO_GRACE_MS = 3000;
+  let noVideoTimer = null;
+
+  // Reads the user-chosen source/target languages from chrome.storage.local.
+  // Called on every action that restarts the backend pipeline (start, seek,
+  // resume-via-seek) so a popup change takes effect on the next seek without
+  // the user having to reload the page.
+  async function getLangs() {
+    try {
+      const stored = await chrome.storage.local.get([SRC_LANG_KEY, TGT_LANG_KEY]);
+      return {
+        sourceLanguage: stored[SRC_LANG_KEY] || null,
+        targetLanguage: stored[TGT_LANG_KEY] || null,
+      };
+    } catch {
+      return { sourceLanguage: null, targetLanguage: null };
+    }
+  }
+
+  (async () => {
+    try {
+      const stored = await chrome.storage.local.get([SUBTITLE_OFFSET_KEY]);
+      const v = Number(stored[SUBTITLE_OFFSET_KEY]);
+      if (Number.isFinite(v)) subtitleOffsetS = v;
+    } catch {}
+  })();
+
+  // Live-update offset when the popup writes a new value.
+  if (chrome?.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !changes[SUBTITLE_OFFSET_KEY]) return;
+      const v = Number(changes[SUBTITLE_OFFSET_KEY].newValue);
+      if (Number.isFinite(v)) {
+        subtitleOffsetS = v;
+        dbg("subtitle_offset_update", { value: v });
+      }
+    });
+  }
 
   // ---- Skip-ahead with self-tuning seekOffset ------------------------------
   // When the user (or we) seek to video-time T, we don't ask the backend to
@@ -241,14 +282,15 @@
     let seekTimer = null;
     const debouncedSeek = () => {
       if (seekTimer) clearTimeout(seekTimer);
-      seekTimer = setTimeout(() => {
+      seekTimer = setTimeout(async () => {
         seekTimer = null;
         const raw = v.currentTime;
         const target = computeTargetTime(raw);
-        log("seek → backend", { raw, target, seekOffset });
-        dbg("seek_action", { raw, target, seekOffset });
+        const langs = await getLangs();
+        log("seek → backend", { raw, target, seekOffset, langs });
+        dbg("seek_action", { raw, target, seekOffset, ...langs });
         markRestart("user_seek");
-        sendAction("seek", { time: target });
+        sendAction("seek", { time: target, ...langs });
       }, 400);
     };
 
@@ -257,15 +299,16 @@
     // after a seek — so we gate the pipeline restart by checking the time
     // since the last restart. If a seek just restarted us, skip; otherwise
     // this is a genuine resume-from-pause and we want skip-ahead semantics.
-    v.addEventListener("playing", () => {
+    v.addEventListener("playing", async () => {
       setActiveVideo(v);
       const sinceRestart = performance.now() - lastRestartAt;
       if (!sessionStarted || sinceRestart < PLAYING_RESUME_COOLDOWN_MS) return;
       const raw = v.currentTime;
       const target = computeTargetTime(raw);
-      dbg("resume_via_seek", { raw, target, seekOffset, sinceRestart });
+      const langs = await getLangs();
+      dbg("resume_via_seek", { raw, target, seekOffset, sinceRestart, ...langs });
       markRestart("resume_via_seek");
-      sendAction("seek", { time: target });
+      sendAction("seek", { time: target, ...langs });
     });
     v.addEventListener("pause", () => {
       if (v === activeVideo) sendAction("pause");
@@ -301,6 +344,7 @@
 
   const mo = new MutationObserver((muts) => {
     let needsRescan = false;
+    let videoRemoved = false;
     for (const m of muts) {
       for (const n of m.addedNodes || []) {
         if (n.nodeType !== 1) continue;
@@ -312,8 +356,18 @@
           needsRescan = true;
         }
       }
+      for (const n of m.removedNodes || []) {
+        if (n.nodeType !== 1) continue;
+        if (
+          n.tagName === "VIDEO" ||
+          (n.querySelector && n.querySelector("video"))
+        ) {
+          videoRemoved = true;
+        }
+      }
     }
     if (needsRescan) rescan();
+    if (videoRemoved) checkVideoStillPresent();
   });
 
   function startObserver() {
@@ -440,38 +494,14 @@
     const incomingText = payload.text.trim();
     if (!incomingText) return;
     const incomingWords = Array.isArray(payload.words) ? payload.words : [];
-    const last = subtitleBuffer[subtitleBuffer.length - 1];
-    const gap = last ? payload.start - last.end : Infinity;
-    const wouldFit =
-      last && last.text.length + 1 + incomingText.length <= MAX_SENTENCE_CHARS;
-    const sentenceEnded = last && SENTENCE_END_RE.test(last.text);
-    if (last && gap < MERGE_GAP_S && wouldFit && !sentenceEnded) {
-      // Extend the running sentence in place.
-      last.text = (last.text + " " + incomingText).replace(/\s+/g, " ");
-      last.end = payload.end;
-      if (incomingWords.length) {
-        last.words = (last.words || []).concat(incomingWords);
-      }
-      dbg("sub_merge", { gap, len: last.text.length, end: last.end });
-    } else {
-      subtitleBuffer.push({
-        start: payload.start,
-        end: payload.end,
-        text: incomingText,
-        words: incomingWords.slice(),
-      });
-      dbg("sub_new", {
-        reason: !last
-          ? "first"
-          : sentenceEnded
-          ? "punct"
-          : gap >= MERGE_GAP_S
-          ? "gap"
-          : "len_cap",
-        gap,
-        start: payload.start,
-      });
-    }
+    // Backend already merges + translates into finalized sentences, so
+    // each event is its own buffer entry — no client-side merge needed.
+    subtitleBuffer.push({
+      start: payload.start,
+      end: payload.end,
+      text: incomingText,
+      words: incomingWords.slice(),
+    });
     // Per-sub lag tuning. If this sub's end is behind the playhead, the
     // current pipeline under-skipped — bump seekOffset by a fraction of
     // the lag so the next seek's pipeline starts that much further ahead.
@@ -501,13 +531,17 @@
   }
 
   function pickActiveSubtitle(now) {
+    // Apply the user's manual offset by shifting `now` backwards: an offset
+    // of +1.0 means "show 1 s later", which is equivalent to pretending the
+    // playhead is 1 s behind when checking subtitle windows.
+    const adjNow = now - subtitleOffsetS;
     // Newest-first so when whisper revises a phrase ("2 million." → "2
     // million kilograms.") the latest revision wins. Each revision overlaps
     // the previous one in time, so iterating from the end finds the most
     // refined text that still contains `now`.
     for (let i = subtitleBuffer.length - 1; i >= 0; i--) {
       const s = subtitleBuffer[i];
-      if (s.start - SHOW_GRACE_BEFORE <= now && now <= s.end + SHOW_GRACE_AFTER) {
+      if (s.start - SHOW_GRACE_BEFORE <= adjNow && adjNow <= s.end + SHOW_GRACE_AFTER) {
         return s;
       }
     }
@@ -545,7 +579,7 @@
     return bgPort;
   }
 
-  function maybeStart() {
+  async function maybeStart() {
     if (sessionStarted) return;
     if (!activeVideo) {
       log("maybeStart: no <video> yet");
@@ -559,8 +593,9 @@
     }
     const raw = activeVideo.currentTime || 0;
     const target = computeTargetTime(raw);
-    log("maybeStart: starting session with url=", url, { raw, target, seekOffset });
-    dbg("maybe_start", { url, raw, target, seekOffset });
+    const langs = await getLangs();
+    log("maybeStart: starting session with url=", url, { raw, target, seekOffset, langs });
+    dbg("maybe_start", { url, raw, target, seekOffset, ...langs });
     sessionStarted = true;
     lastUrl = url;
 
@@ -573,6 +608,7 @@
         pageUrl: location.href,
         userAgent: navigator.userAgent,
         startTime: target,
+        ...langs,
       },
       (resp) => {
         if (chrome.runtime.lastError || !resp || !resp.ok) {
@@ -594,10 +630,68 @@
     });
   }
 
-  // Tear down on unload so the backend can free ffmpeg.
-  window.addEventListener("beforeunload", () => {
-    if (sessionStarted) {
-      chrome.runtime.sendMessage({ type: "subsync.stop", sessionId: SESSION_ID });
+  function teardownSession(reason) {
+    if (noVideoTimer) {
+      clearTimeout(noVideoTimer);
+      noVideoTimer = null;
     }
-  });
+    if (!sessionStarted) {
+      activeVideo = null;
+      return;
+    }
+    log("[SubSync] tearing down session:", reason);
+    dbg("session_teardown", { reason, url: location.href });
+    try {
+      chrome.runtime.sendMessage({ type: "subsync.stop", sessionId: SESSION_ID });
+    } catch {}
+    sessionStarted = false;
+    activeVideo = null;
+    candidateUrls.length = 0;
+    lastUrl = null;
+    subtitleBuffer.length = 0;
+    if (overlayText) {
+      overlayText.textContent = "";
+      overlayText.style.opacity = "0";
+    }
+    if (overlay) {
+      overlay.remove();
+      overlay = null;
+      overlayText = null;
+    }
+    if (bgPort) {
+      try { bgPort.disconnect(); } catch {}
+      bgPort = null;
+    }
+  }
+
+  // Called whenever the DOM tells us a <video> went away. If a fresh video
+  // exists (player swap, quality switch), bind to it and carry on. If the
+  // page has no video at all, schedule a tear-down after NO_VIDEO_GRACE_MS
+  // — short remounts during SPA navigation don't kill the session.
+  function checkVideoStillPresent() {
+    const all = findAllVideos();
+    if (all.length > 0) {
+      if (activeVideo && !all.includes(activeVideo)) {
+        const best = pickBestVideo(all) || all[0];
+        if (best && best !== activeVideo) {
+          log("[SubSync] activeVideo gone — switching to replacement");
+          dbg("video_replaced", { url: location.href });
+          setActiveVideo(best);
+        }
+      }
+      if (noVideoTimer) {
+        clearTimeout(noVideoTimer);
+        noVideoTimer = null;
+      }
+      return;
+    }
+    if (!sessionStarted) return;
+    if (noVideoTimer) return;
+    noVideoTimer = setTimeout(() => {
+      noVideoTimer = null;
+      if (findAllVideos().length === 0) teardownSession("no_video");
+    }, NO_VIDEO_GRACE_MS);
+  }
+
+  window.addEventListener("beforeunload", () => teardownSession("beforeunload"));
 })();
