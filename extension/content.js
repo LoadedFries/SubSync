@@ -23,8 +23,11 @@
   let overlay = null;
   let overlayText = null;
   let sessionStarted = false;
-  let lastUrl = null;
-  let candidateUrls = []; // {url, ts}
+  let candidateUrls = []; // { url, ts }
+  // Listener bookkeeping so attachOverlay can clean up the previous overlay's
+  // window/document listeners (otherwise they stack on every reposition).
+  let overlayAbort = null;
+  let overlayResizeObserver = null;
   // Every subtitle the backend ships, in arrival order. Each entry is
   // {start, end, text} with start/end in absolute video time. tickOverlay
   // picks the one whose window contains video.currentTime — so the painted
@@ -32,13 +35,9 @@
   // happened to arrive last.
   const subtitleBuffer = [];
   const SUBTITLE_BUFFER_MAX = 1000;
-  // Tolerance around backend [start, end]. The trailing grace keeps the
-  // line visible briefly after the spoken phrase ends; the leading grace
-  // hides brief seek-jitter inside a window.
   // Read-ahead: show the sentence 2 s before its first word is spoken so
-  // the viewer can preview the line, like a real broadcast subtitle. The
-  // trailing edge stays exact — line vanishes the instant the last word
-  // ends.
+  // the viewer can preview the line, broadcast-caption style. Trailing edge
+  // stays exact — the line vanishes the instant the last word ends.
   const SHOW_GRACE_BEFORE = 2.0;
   const SHOW_GRACE_AFTER = 0.0;
 
@@ -133,25 +132,25 @@
 
   let bgPort = null;
 
-  // Vertical offset (in px) applied to the subtitle text so the user can
-  // drag it up/down. Persisted in localStorage so it survives reloads.
+  // Vertical offset (in px) the user has dragged the subtitle to. Persisted
+  // in localStorage so it survives reloads.
+  const SUBTITLE_OFFSET_Y_KEY = "subsync.offsetY";
   let subtitleOffsetY = 0;
   try {
-    const stored = parseFloat(localStorage.getItem("subsync.offsetY") || "0");
+    const stored = parseFloat(localStorage.getItem(SUBTITLE_OFFSET_Y_KEY) || "0");
     if (Number.isFinite(stored)) subtitleOffsetY = stored;
   } catch {}
 
-  // ---------- page-world sniffer message bridge ----------------------------
-  // inject.js is now a world:"MAIN" content script (declared in manifest)
-  // so the browser injects it natively, bypassing page CSP.
-
-  const DBG = true;
-  const log = (...a) => DBG && console.log("[SubSync]", ...a);
-
-  // Forward debug events to backend /debug/log so backend stdout becomes a
-  // single unified log stream. Non-blocking; failures swallowed silently.
+  // ---------- logging -------------------------------------------------------
+  // Flip DEBUG to surface verbose console output AND forward each event to
+  // the backend's /debug/log endpoint for a unified extension+backend stream.
+  // Off in production — keeps console quiet and avoids per-event POSTs.
+  const DEBUG = false;
   const BACKEND_DBG_URL = "http://127.0.0.1:8765/debug/log";
+
+  const log = (...a) => { if (DEBUG) console.log("[SubSync]", ...a); };
   function dbg(tag, extra) {
+    if (!DEBUG) return;
     try {
       fetch(BACKEND_DBG_URL, {
         method: "POST",
@@ -387,6 +386,7 @@
   // ---------- overlay -------------------------------------------------------
 
   function attachOverlay(video) {
+    detachOverlayListeners();
     if (overlay) overlay.remove();
     overlay = document.createElement("div");
     overlay.className = "subsync-overlay";
@@ -394,29 +394,31 @@
     overlayText.className = "subsync-overlay-text";
     overlay.appendChild(overlayText);
 
-    // Mount at the document root (or the fullscreen element when present)
-    // so the overlay sits in its own stacking context above the player UI.
-    // Combined with position: fixed (in overlay.css), this puts the subtitle
-    // above every video-control z-index trap.
+    // Mount at the document root (or fullscreen element) so the overlay
+    // gets its own stacking context above the player's UI. Combined with
+    // position: fixed (overlay.css) this clears any z-index trap.
     mountOverlay();
 
     const reposition = () => {
       if (!overlay || !activeVideo) return;
       const r = activeVideo.getBoundingClientRect();
-      // Viewport coordinates — position: fixed uses those directly.
       overlay.style.left = `${r.left}px`;
       overlay.style.top = `${r.top}px`;
       overlay.style.width = `${r.width}px`;
       overlay.style.height = `${r.height}px`;
     };
     reposition();
-    new ResizeObserver(reposition).observe(video);
-    window.addEventListener("resize", reposition);
-    window.addEventListener("scroll", reposition, true);
+
+    overlayAbort = new AbortController();
+    const { signal } = overlayAbort;
+    overlayResizeObserver = new ResizeObserver(reposition);
+    overlayResizeObserver.observe(video);
+    window.addEventListener("resize", reposition, { signal });
+    window.addEventListener("scroll", reposition, { signal, capture: true });
     document.addEventListener("fullscreenchange", () => {
       mountOverlay();
       reposition();
-    });
+    }, { signal });
 
     applySubtitleOffset();
     attachDragHandlers();
@@ -467,7 +469,7 @@
       document.removeEventListener("touchmove", onMove);
       document.removeEventListener("touchend", onUp);
       try {
-        localStorage.setItem("subsync.offsetY", String(subtitleOffsetY));
+        localStorage.setItem(SUBTITLE_OFFSET_Y_KEY, String(subtitleOffsetY));
       } catch {}
     };
 
@@ -569,8 +571,6 @@
       if (msg.type === "subtitle") {
         log("subtitle:", msg.payload);
         receiveSubtitle(msg.payload);
-      } else if (msg.type === "status") {
-        // Could surface in popup
       }
     });
     bgPort.onDisconnect.addListener(() => {
@@ -597,7 +597,6 @@
     log("maybeStart: starting session with url=", url, { raw, target, seekOffset, langs });
     dbg("maybe_start", { url, raw, target, seekOffset, ...langs });
     sessionStarted = true;
-    lastUrl = url;
 
     connectPort();
     chrome.runtime.sendMessage(
@@ -647,12 +646,8 @@
     sessionStarted = false;
     activeVideo = null;
     candidateUrls.length = 0;
-    lastUrl = null;
     subtitleBuffer.length = 0;
-    if (overlayText) {
-      overlayText.textContent = "";
-      overlayText.style.opacity = "0";
-    }
+    detachOverlayListeners();
     if (overlay) {
       overlay.remove();
       overlay = null;
@@ -661,6 +656,17 @@
     if (bgPort) {
       try { bgPort.disconnect(); } catch {}
       bgPort = null;
+    }
+  }
+
+  function detachOverlayListeners() {
+    if (overlayAbort) {
+      try { overlayAbort.abort(); } catch {}
+      overlayAbort = null;
+    }
+    if (overlayResizeObserver) {
+      try { overlayResizeObserver.disconnect(); } catch {}
+      overlayResizeObserver = null;
     }
   }
 

@@ -8,7 +8,6 @@
 (() => {
   if (window.__subsyncInjected) return;
   window.__subsyncInjected = true;
-  console.log("[SubSync inject] page-world sniffer active in", location.href);
 
   const MEDIA_RE = /\.(m3u8|mpd)(\?|#|$)/i;
 

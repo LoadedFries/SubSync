@@ -103,16 +103,14 @@ class Transcriber:
         if buffer_duration < 1.5:
             return []
 
-        # Diagnostic: audio level (RMS + peak). If RMS ~ 0 the stream is silent;
-        # if RMS is healthy but VAD strips everything, the threshold is too high.
+        # If the buffer is essentially silent, skip whisper entirely. RMS and
+        # peak are logged so a "VAD ate everything" symptom is debuggable.
         rms = float(np.sqrt(np.mean(state.buffer ** 2)))
         peak = float(np.max(np.abs(state.buffer))) if state.buffer.size else 0.0
-        log.info(
+        log.debug(
             "transcribe: dur=%.2fs rms=%.4f peak=%.4f base=%.2f",
             buffer_duration, rms, peak, buffer_start_time,
         )
-
-        # If the buffer is essentially silent, skip whisper entirely.
         if rms < 0.0005:
             return []
 
@@ -151,7 +149,7 @@ class Transcriber:
                     state.buffer, language=None, **transcribe_kwargs
                 )
                 raw = list(segments_iter)
-            log.info("transcribe: raw_segments=%d", len(raw))
+            log.debug("transcribe: raw_segments=%d", len(raw))
 
         # Filter on the word level so we emit only words that are (a) not
         # already committed and (b) old enough that whisper won't revise
@@ -195,7 +193,7 @@ class Transcriber:
         state.last_committed_end = new_last_committed_end
 
         if committed:
-            log.info(
+            log.debug(
                 "transcribe: words=%d kept=%d committed=%d last_end=%.2f",
                 total_words, kept_words_total, len(committed), state.last_committed_end,
             )

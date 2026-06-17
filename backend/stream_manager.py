@@ -122,6 +122,14 @@ class FFmpegStream:
             target=self._stderr_drain, name="ffmpeg-stderr", daemon=True
         ).start()
 
+    # Anything matching these in ffmpeg's stderr is surfaced at WARNING so
+    # broken CDN responses or auth failures are visible without tailing
+    # debug logs. Everything else is verbose ffmpeg progress noise.
+    _STDERR_WARN_TOKENS = (
+        "error", "failed", "403", "404",
+        "forbidden", "not found", "denied", "invalid",
+    )
+
     def _stderr_drain(self) -> None:
         assert self.proc and self.proc.stderr
         for line in self.proc.stderr:
@@ -129,13 +137,10 @@ class FFmpegStream:
                 msg = line.decode(errors="replace").rstrip()
                 if not msg:
                     continue
-                # ffmpeg is verbose; surface anything that looks like a problem
-                # at WARNING, the rest at INFO so they show up by default.
-                lower = msg.lower()
-                if any(k in lower for k in ("error", "failed", "403", "404", "forbidden", "not found", "denied", "invalid")):
+                if any(t in msg.lower() for t in self._STDERR_WARN_TOKENS):
                     log.warning("ffmpeg: %s", msg)
                 else:
-                    log.info("ffmpeg: %s", msg)
+                    log.debug("ffmpeg: %s", msg)
             except Exception:
                 pass
 

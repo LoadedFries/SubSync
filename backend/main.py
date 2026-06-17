@@ -18,16 +18,18 @@ one per video tab).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import time
-import uuid
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
 
-import numpy as np
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -509,55 +511,43 @@ async def debug_log(request: Request):
     return {"ok": True}
 
 
+def _probe_fetch(url: str, headers: Dict[str, str]) -> Dict:
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read(4096)
+            return {
+                "url": url,
+                "status": resp.status,
+                "headers": dict(resp.headers),
+                "len_first_4k": len(body),
+                "head_preview": body[:512].decode("utf-8", "replace"),
+            }
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(512).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return {"url": url, "status": e.code, "error": str(e), "head_preview": body}
+    except Exception as e:
+        return {"url": url, "error": f"{type(e).__name__}: {e}"}
+
+
 @app.post("/debug/probe")
 async def debug_probe(req: StartRequest):
-    """
-    Fetch the m3u8 (and its first segment) with the supplied headers and
-    report HTTP status + first KB. Useful for diagnosing CDN rejections
-    without spinning up ffmpeg.
-    """
-    import urllib.request
-    import urllib.error
-    import re as _re
-
-    def _fetch(url: str, headers: Dict[str, str]) -> Dict:
-        try:
-            r = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(r, timeout=10) as resp:
-                body = resp.read(4096)
-                return {
-                    "url": url,
-                    "status": resp.status,
-                    "headers": dict(resp.headers),
-                    "len_first_4k": len(body),
-                    "head_preview": body[:512].decode("utf-8", "replace"),
-                }
-        except urllib.error.HTTPError as e:
-            try:
-                body = e.read(512).decode("utf-8", "replace")
-            except Exception:
-                body = ""
-            return {"url": url, "status": e.code, "error": str(e), "head_preview": body}
-        except Exception as e:
-            return {"url": url, "error": f"{type(e).__name__}: {e}"}
-
-    manifest = _fetch(req.url, req.headers)
+    """Fetch the m3u8 (and its first segment) with the supplied headers and
+    report HTTP status + first KB — diagnoses CDN rejections without ffmpeg."""
+    manifest = _probe_fetch(req.url, req.headers)
     seg_result = None
     body = manifest.get("head_preview", "")
     if "#EXTM3U" in body:
-        # Find first segment line (non-#-prefixed)
         seg_line = next(
-            (
-                l.strip()
-                for l in body.splitlines()
-                if l.strip() and not l.startswith("#")
-            ),
+            (l.strip() for l in body.splitlines()
+             if l.strip() and not l.startswith("#")),
             None,
         )
         if seg_line:
-            from urllib.parse import urljoin
-            seg_url = urljoin(req.url, seg_line)
-            seg_result = _fetch(seg_url, req.headers)
+            seg_result = _probe_fetch(urljoin(req.url, seg_line), req.headers)
     return {"manifest": manifest, "first_segment": seg_result}
 
 
@@ -667,7 +657,7 @@ async def session_stream(request: Request, sessionId: str):
     queue: asyncio.Queue = asyncio.Queue(maxsize=256)
     session.subscribers.append(queue)
     session.last_active_at = time.monotonic()
-    log.info("[%s] SSE subscribe (subscribers=%d)", session.id, len(session.subscribers))
+    log.info("[%s] SSE subscribe (n=%d)", session.id, len(session.subscribers))
 
     async def event_gen():
         try:
@@ -685,7 +675,6 @@ async def session_stream(request: Request, sessionId: str):
                 if isinstance(payload, dict) and payload.get("_eof"):
                     yield {"event": "end", "data": "{}"}
                     break
-                import json
                 yield {"event": "subtitle", "data": json.dumps(payload)}
                 session.last_active_at = time.monotonic()
         finally:
@@ -693,12 +682,10 @@ async def session_stream(request: Request, sessionId: str):
                 session.subscribers.remove(queue)
             except ValueError:
                 pass
-            # Subscriber gone — start the idle clock from now so the reaper
-            # waits the full IDLE_TIMEOUT_S from disconnect (not from the
-            # last yielded event) before destroying.
+            # Reaper waits IDLE_TIMEOUT_S from disconnect, not from last event.
             session.last_active_at = time.monotonic()
             log.info(
-                "[%s] SSE unsubscribe (subscribers=%d)",
+                "[%s] SSE unsubscribe (n=%d)",
                 session.id, len(session.subscribers),
             )
 
